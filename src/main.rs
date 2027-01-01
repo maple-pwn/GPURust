@@ -14,7 +14,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE:&str="Usage: gpurust [--cuda] <input.rs> -o <output.o>\n       gpurust --check <input.rs>\n       gpurust --dump-plan <input.rs>";
+const USAGE:&str="Usage: gpurust [--cuda] [--] <input.rs> -o <output.o>\n       gpurust --check [--] <input.rs>\n       gpurust --dump-plan [--] <input.rs>";
 
 fn run() -> Result<(), String> {
     let mut input = None;
@@ -22,9 +22,18 @@ fn run() -> Result<(), String> {
     let mut check = false;
     let mut use_cuda = false;
     let mut dump = false;
+    let mut positional = false;
     let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
+        if positional {
+            if input.is_some() {
+                return Err(USAGE.into());
+            }
+            input = Some(PathBuf::from(arg));
+            continue;
+        }
         match arg.to_str() {
+            Some("--") => positional = true,
             Some("--help" | "-h") => {
                 println!("{USAGE}");
                 return Ok(());
