@@ -45,4 +45,6 @@ cc examples/main.c gpu.o -o gpu-demo
 
 运行 `bash scripts/check.sh` 检查格式、Clippy、单元测试、实验数据和示例链接。需要 rustfmt、Clippy、Python 3.9 以上。运行 `python3 research/replay.py` 可单独复核来自 100 个库的 7,194 次集合相交查询。
 
+运行 `bash scripts/check.sh --cuda` 可对 32 个导出函数执行 2,538 组差分测试，比较 CPU 与 CUDA 的完整目标文件，并逐项核对 rustc 和独立 Python 参考值。默认检查脚本也会执行纯 CPU 差分测试。
+
 欢迎从[贡献指南](CONTRIBUTING.md)选择一个可复现的问题。项目按 [MIT 许可证](LICENSE) 发布。

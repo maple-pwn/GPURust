@@ -72,6 +72,8 @@ Expressions have a nesting limit of 64. Recursive call graphs, arithmetic, local
 bash scripts/check.sh
 ```
 
+This needs Python 3.9+, rustfmt, Clippy and a C toolchain. The [differential suite](tests/differential.py) compares 32 exported functions on 2,538 inputs against rustc and an independent Python reference. It covers signed limits, all six argument registers, nested calls and both sides of comparisons. Use `bash scripts/check.sh --cuda` to also compare CPU and CUDA objects byte for byte and execute both. Tests compile and run only generated fixtures and the bundled example.
+
 The [closure experiment](research/README.md) explains why measuring task granularity matters. Replay its 7,194 queries with Python 3.9+ and no GPU.
 
 [Contribute](CONTRIBUTING.md) · [Open tasks](https://github.com/maple-pwn/GPURust/issues) · [MIT license](LICENSE)
