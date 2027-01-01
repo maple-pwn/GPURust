@@ -150,3 +150,29 @@ fn a_cpu_only_build_does_not_silently_emulate_cuda() {
     assert!(!out.exists());
     assert!(String::from_utf8_lossy(&run.stderr).contains("--features cuda"));
 }
+
+
+#[test]
+fn end_of_options_marker_allows_dash_input() {
+    let work = scratch("dash");
+    fs::write(work.0.join("-demo.rs"), "fn f() -> i32 { 42 }\n").unwrap();
+    for args in [
+        vec!["--check", "--", "-demo.rs"],
+        vec!["--dump-plan", "--", "-demo.rs"],
+        vec!["-o", "demo.o", "--", "-demo.rs"],
+    ] {
+        let run = Command::new(env!("CARGO_BIN_EXE_gpurust"))
+            .current_dir(&work.0)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{args:?}: {}", String::from_utf8_lossy(&run.stderr));
+    }
+    assert!(work.0.join("demo.o").exists());
+    let run = Command::new(env!("CARGO_BIN_EXE_gpurust"))
+        .current_dir(&work.0)
+        .args(["--check", "--", "-demo.rs", "extra.rs"])
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+}
