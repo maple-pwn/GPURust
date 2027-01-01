@@ -34,6 +34,32 @@ RELATIONS = {
 }
 
 
+def i32(value):
+    """Reduce an unbounded Python integer to a signed two's-complement i32."""
+    return (value - MIN) % (1 << 32) + MIN
+
+
+def expression(rng, depth):
+    """Construct a Rust expression and a callable over its argument tuple."""
+    if depth == 0:
+        index = rng.randrange(4)
+        return f"p{index}", lambda args: args[index]
+    left, lhs = expression(rng, depth - 1)
+    op, fn = rng.choice([
+        ("+", operator.add), ("-", operator.sub), ("*", operator.mul),
+        ("higher", max), ("lower", min), ("neg", operator.neg),
+    ])
+    if op == "neg":
+        return f"-({left})", lambda args: i32(-lhs(args))
+    right, rhs = expression(rng, depth - 1)
+    if op in ("higher", "lower"):
+        text = f"{op}({left}, {right})"
+    else:
+        text = f"({left} {op} {right})"
+    # Wrap before subsequent comparisons, even when the final result would fit.
+    return text, lambda args: i32(fn(lhs(args), rhs(args)))
+
+
 def cases():
     """Yield the symbol, arity, Rust expression and independent reference."""
     yield "gp_zero", 0, "higher(42, 17)", lambda: 42
@@ -68,6 +94,43 @@ def cases():
         "} else { higher(p3, p0) }",
         lambda a, b, c, d: (c if a == d else b) if max(a, b) >= min(c, d) else max(d, a),
     )
+    yield "gp_neg", 1, "-p0", lambda x: i32(-x)
+    yield "gp_sub", 2, "p0 - p1 - 1", lambda x, y: i32(x - y - 1)
+    yield "gp_precedence", 2, "p0 + p1 * 3", lambda x, y: i32(x + y * 3)
+    yield "gp_parens", 2, "-(p0 + p1) * 3", lambda x, y: i32(-(x + y) * 3)
+    yield "gp_min_literal", 1, "p0 - -2147483648", lambda x: i32(x - MIN)
+    yield (
+        "gp_wrap_compare", 2,
+        "let x: i32 = p0 + p1; if x < p0 { -1 } else { 1 }",
+        lambda x, y: -1 if i32(x + y) < x else 1,
+    )
+    yield (
+        "gp_shadow", 2,
+        "let p0 = p0 + 1; let x: i32 = p0 * p1; "
+        "let y = { let x = x - p1; let p0 = x + 5; p0 }; "
+        "x + y - p0",
+        lambda a, b: i32((a + 1) * b + (a * b + 5) - (a + 1)),
+    )
+    yield (
+        "gp_scoped_branch", 2,
+        "let x = higher(p0, p1); "
+        "let y = if p0 < p1 { let x = x * p0; x + 2 } "
+        "else { let x = x - p1; x * 3 }; lower(x, y)",
+        lambda a, b: min(max(a, b), i32(a * b + 2 if a < b else (a - b) * 3)),
+    )
+    # Keep early values live across a frame large enough to require disp32.
+    bindings = ["let v0 = p0;"]
+    bindings.extend(f"let v{i} = v{i - 1} + {i};" for i in range(1, 48))
+    yield (
+        "gp_large_frame", 1,
+        " ".join(bindings) + " higher(v0, v47) - v31",
+        lambda x: i32(max(x, i32(x + sum(range(48)))) - x - sum(range(32))),
+    )
+    rng = random.Random(SEED)
+    for index in range(24):
+        text, evaluate = expression(rng, 4)
+        yield (f"gp_mix_{index}", 4, text,
+               lambda *args, evaluate=evaluate: evaluate(args))
 
 
 def source(suite):
@@ -142,7 +205,8 @@ def main():
         cpu = work / "cpu.o"
         subprocess.run([
             "rustc", "--edition=2024", "--crate-type=lib", "--emit=obj",
-            "-A", "unused-variables", "-C", "panic=abort", "-C", "relocation-model=pic", src, "-o", reference,
+            "-A", "unused-variables", "-A", "unused-parens", "-C", "panic=abort",
+            "-C", "overflow-checks=off", "-C", "relocation-model=pic", src, "-o", reference,
         ], check=True)
         compiler = args.compiler.resolve()
         subprocess.run([compiler, src, "-o", cpu], check=True)
