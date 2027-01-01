@@ -13,3 +13,12 @@ target/release/gpurust --check examples/max.rs
 target/release/gpurust examples/max.rs -o "$work/max.o"
 cc examples/main.c "$work/max.o" -o "$work/demo"
 "$work/demo"
+python3 tests/differential.py
+if [[ "${1:-}" == "--cuda" ]]; then
+    export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
+    export LD_LIBRARY_PATH="$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
+    cargo clippy --features cuda --locked --all-targets -- -D warnings
+    cargo test --features cuda --locked
+    cargo build --release --features cuda --locked
+    python3 tests/differential.py --cuda
+fi
