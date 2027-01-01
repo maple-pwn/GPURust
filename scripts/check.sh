@@ -8,6 +8,7 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 python3 research/replay.py
+python3 scripts/bench.py --report research/rtx5070-layout.csv
 cargo build --locked --release
 target/release/gpurust --check examples/max.rs
 target/release/gpurust examples/max.rs -o "$work/max.o"
