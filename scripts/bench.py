@@ -79,7 +79,9 @@ def validate(data):
                 for rep in range(count)}
     runs = {}
     sizes = {}
-    for row in data:
+    for line, row in enumerate(data, 2):
+        if None in row or None in row.values():
+            raise ValueError(f"wrong field count in record {line} (functions={row['functions']})")
         n = int(row["functions"])
         if not 1 <= n <= 65536:
             raise ValueError("unexpected function count")
@@ -140,7 +142,10 @@ def main():
     if any(n <= 0 or n > 65536 for n in sizes) or len(set(sizes)) != len(sizes):
         parser.error("use distinct counts between 1 and 65536")
     if args.report:
-        report(args.report, args.sizes)
+        try:
+            report(args.report, args.sizes)
+        except (ValueError, OSError, csv.Error) as error:
+            parser.exit(1, f"bench.py: {args.report}: {error}\n")
         return
     output = args.output.resolve()
     if output.suffix != ".csv" or output.exists():
