@@ -5,6 +5,8 @@ mod elf;
 mod frontend;
 mod inspect;
 mod lower;
+#[cfg(all(test, feature = "cuda"))]
+mod measurement;
 
 use std::env;
 use std::fs;

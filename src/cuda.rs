@@ -11,10 +11,19 @@ unsafe extern "C" {
         count: u32,
         out: *mut u8,
         capacity: u32,
+        profile_ms: *mut f32,
     ) -> *const c_char;
 }
 
 pub fn encode(p: &Program<'_>) -> Result<(Vec<u8>, Vec<u32>), String> {
+    emit(p, None)
+}
+
+// Profiling is opt-in. Ordinary compilations create no CUDA events.
+pub(super) fn emit(
+    p: &Program<'_>,
+    profile_ms: Option<&mut [f32; 3]>,
+) -> Result<(Vec<u8>, Vec<u32>), String> {
     let n = u32::try_from(p.rows.len()).map_err(|_| "too many rows")?;
     let count = u32::try_from(p.starts.len()).map_err(|_| "too many function boundaries")?;
     let capacity = n
@@ -22,9 +31,11 @@ pub fn encode(p: &Program<'_>) -> Result<(Vec<u8>, Vec<u32>), String> {
         .ok_or("text allocation overflow")?;
     let mut bounds = p.starts.clone();
     let mut text = vec![0; capacity as usize];
+    let times = profile_ms.map_or(std::ptr::null_mut(), |v| v.as_mut_ptr());
     // SAFETY: lower::lower supplies an array of repr(C) records, valid
     // target indices and a sentinel equal to n. The synchronous call copies
     // no more than capacity bytes and updates exactly count boundaries.
+    // A non-null timing pointer has room for all three f32 measurements.
     let error = unsafe {
         gp_emit(
             p.rows.as_ptr(),
@@ -33,6 +44,7 @@ pub fn encode(p: &Program<'_>) -> Result<(Vec<u8>, Vec<u32>), String> {
             count,
             text.as_mut_ptr(),
             capacity,
+            times,
         )
     };
     if !error.is_null() {
