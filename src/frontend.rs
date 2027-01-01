@@ -160,7 +160,9 @@ fn diagnostic(src: &str, offset: usize, msg: &str) -> String {
     let line_end = src[line_start..]
         .find('\n')
         .map_or(src.len(), |i| line_start + i);
-    let chars: Vec<char> = src[line_start..line_end].chars().collect();
+    let line_text = src[line_start..line_end].strip_suffix('
+').unwrap_or(&src[line_start..line_end]);
+    let chars: Vec<char> = line_text.chars().collect();
     let pos = prefix[line_start..].chars().count().min(chars.len());
     let col = pos + 1;
     let (text, caret) = excerpt(&chars, pos);
