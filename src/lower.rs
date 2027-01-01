@@ -1,7 +1,7 @@
 //! Lower expressions into a flat instruction plan. Branches initially refer to
 //! row indices. Widths do not depend on jump distance, so a single prefix sum
 //! gives each instruction its own disjoint output slice.
-use crate::frontend::{Cmp, Expr, Function};
+use crate::frontend::{BinOp, Cmp, Expr, Function};
 
 const FRAME: u32 = 0;
 const SAVE: u32 = 1;
@@ -13,6 +13,11 @@ const CALL: u32 = 6;
 const CMP: u32 = 7;
 const JUMP: u32 = 14;
 const RET: u32 = 15;
+const STORE: u32 = 16;
+const ADD: u32 = 17;
+const SUB: u32 = 18;
+const MUL: u32 = 19;
+const NEG: u32 = 20;
 
 // The conditional opcode represents a jump on the *false* path.
 fn branch(c: Cmp) -> u32 {
@@ -36,10 +41,18 @@ pub struct Row {
 impl Row {
     fn width(&self) -> u32 {
         match self.op {
-            FRAME => 8,
-            SAVE => 4,
-            LOAD | CMP => 3,
-            IMM | CALL | JUMP => 5,
+            FRAME => 11,
+            SAVE | MUL => 4,
+            CMP | ADD => 3,
+            IMM | CALL | JUMP | SUB => 5,
+            LOAD | STORE => {
+                if self.arg < 32 {
+                    3
+                } else {
+                    6
+                }
+            }
+            NEG => 2,
             PUSH => 1,
             POP => 1 + u32::from(self.arg >= 4),
             8..=13 => 6,
@@ -73,6 +86,32 @@ impl Builder {
             }
             Expr::Param(i) => {
                 self.emit(LOAD, *i as u32);
+            }
+            Expr::Block { lets, tail } => {
+                // The initializer can read the shadowed value. Only install the
+                // new value after the expression has finished using its slots.
+                for (slot, initializer) in lets {
+                    self.expression(initializer, depth);
+                    self.emit(STORE, *slot as u32);
+                }
+                self.expression(tail, depth);
+            }
+            Expr::Neg(inner) => {
+                self.expression(inner, depth);
+                self.emit(NEG, 0);
+            }
+            Expr::Binary { op, left, right } => {
+                self.expression(left, depth);
+                self.emit(PUSH, 0);
+                self.expression(right, depth + 1);
+                self.emit(
+                    match op {
+                        BinOp::Add => ADD,
+                        BinOp::Sub => SUB,
+                        BinOp::Mul => MUL,
+                    },
+                    0,
+                );
             }
             Expr::Call(target, args) => {
                 for (i, arg) in args.iter().enumerate() {
@@ -123,7 +162,10 @@ pub fn plan(functions: &[Function]) -> Result<Plan<'_>, String> {
     let mut b = Builder::default();
     let mut starts = Vec::new();
     for f in functions {
-        starts.push(b.emit(FRAME, 0));
+        // A single frame for parameters and locals. Completed blocks
+        // can reuse the same slots without changing stack alignment.
+        let frame = (f.slots * 4).next_multiple_of(16);
+        starts.push(b.emit(FRAME, frame as u32));
         for i in 0..f.params.len() {
             b.emit(SAVE, i as u32);
         }
@@ -166,14 +208,31 @@ impl Plan<'_> {
             let i = r.arg as usize;
             debug_assert_eq!(output.len(), r.offset as usize);
             match r.op {
-                FRAME => output.extend([0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 48]),
+                FRAME => {
+                    output.extend([0x55, 0x48, 0x89, 0xe5, 0x48, 0x81, 0xec]);
+                    output.extend(r.arg.to_le_bytes());
+                }
                 SAVE => output.extend([
-                    if i < 4 { 0x48 } else { 0x4c },
+                    if i < 4 { 0x40 } else { 0x44 },
                     0x89,
                     0x45 | (reg[i] << 3),
-                    slot(i),
+                    slot(i) as u8,
                 ]),
-                LOAD => output.extend([0x8b, 0x45, slot(i)]),
+                LOAD | STORE => {
+                    output.push(if r.op == LOAD { 0x8b } else { 0x89 });
+                    if i < 32 {
+                        output.extend([0x45, slot(i) as u8]);
+                    } else {
+                        output.push(0x85);
+                        output.extend(slot(i).to_le_bytes());
+                    }
+                }
+                // Pop the saved left operand into ECX. Retain only the low
+                // 32 bits of each operation (overflow checks disabled).
+                ADD => output.extend([0x59, 0x01, 0xc8]),
+                SUB => output.extend([0x59, 0x29, 0xc1, 0x89, 0xc8]),
+                MUL => output.extend([0x59, 0x0f, 0xaf, 0xc1]),
+                NEG => output.extend([0xf7, 0xd8]),
                 IMM => {
                     output.push(0xb8);
                     output.extend(r.arg.to_le_bytes());
@@ -207,14 +266,31 @@ impl Plan<'_> {
     }
 }
 
-fn slot(i: usize) -> u8 {
-    (-8 * (i as i32 + 1)) as u8
+fn slot(i: usize) -> i32 {
+    -4 * (i as i32 + 1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::frontend::parse;
+
+    #[test]
+    fn stack_displacement_boundary() {
+        let mut code = String::from("fn many()->i32{");
+        for i in 0..33 {
+            code.push_str(&format!("let v{i}={i};"));
+        }
+        code.push_str("v31-v32}");
+        let f = parse(&code).unwrap();
+        let p = plan(&f).unwrap();
+        let text = p.encode();
+        assert_eq!(p.rows[0].arg, 144);
+        assert!(text.windows(3).any(|b| b == [0x8b, 0x45, 0x80]));
+        assert!(text
+            .windows(6)
+            .any(|b| b == [0x8b, 0x85, 0x7c, 0xff, 0xff, 0xff]));
+    }
 
     #[test]
     fn offsets_and_calls_are_resolved() {

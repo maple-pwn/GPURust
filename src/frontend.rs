@@ -8,13 +8,26 @@ pub struct Function {
     pub name: String,
     pub export: bool,
     pub params: Vec<String>,
+    /// High-water mark of parameter and local slots across all lexical scopes.
+    pub slots: usize,
     pub body: Expr,
 }
 
 #[derive(Debug)]
 pub enum Expr {
     Lit(i32),
+    /// A slot read. Parameters occupy the first slots, then scoped locals.
     Param(usize),
+    Neg(Box<Expr>),
+    Binary {
+        left: Box<Expr>,
+        op: BinOp,
+        right: Box<Expr>,
+    },
+    Block {
+        lets: Vec<(usize, Expr)>,
+        tail: Box<Expr>,
+    },
     Call(usize, Vec<Expr>),
     If {
         left: Box<Expr>,
@@ -23,6 +36,13 @@ pub enum Expr {
         yes: Box<Expr>,
         no: Box<Expr>,
     },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -93,7 +113,7 @@ fn lex(src: &str) -> Parsed<Vec<Token<'_>>> {
             i += 3;
         } else if matches!(tail.get(..2), Some(b"->" | b"==" | b"!=" | b"<=" | b">=")) {
             i += 2;
-        } else if b"(){}[]#,:<>-".contains(&bytes[i]) {
+        } else if b"(){}[]#,:<>-+*;=".contains(&bytes[i]) {
             i += 1;
         } else {
             return Err(diagnostic(src, i, "unsupported character or literal"));
@@ -228,43 +248,135 @@ struct Signature {
 
 struct Body<'a, 's> {
     input: Cursor<'a, 's>,
-    params: &'a [String],
+    names: Vec<String>,
+    slots: usize,
     symbols: &'a HashMap<String, (usize, usize)>,
     calls: &'a mut Vec<usize>,
 }
 
+// Syntactic depth limits recursive descent. Height separately bounds left-
+// associative expressions, which grow even inside an iterative parse loop.
+const LIMIT: usize = 64;
+const MAX_SLOTS: usize = 512;
+struct Tree {
+    value: Expr,
+    height: usize,
+}
+
 impl Body<'_, '_> {
-    fn expr(&mut self, depth: usize) -> Parsed<Expr> {
-        if depth >= 64 {
+    fn tree(&self, value: Expr, height: usize) -> Parsed<Tree> {
+        if height > LIMIT {
             return Err(self.input.error("expression nesting limit (64) exceeded"));
+        }
+        Ok(Tree { value, height })
+    }
+
+    // Opening brace consumed by caller. Release locals at the closing brace.
+    fn block(&mut self, depth: usize) -> Parsed<Tree> {
+        if depth >= LIMIT {
+            return Err(self.input.error("block nesting limit (64) exceeded"));
+        }
+        let mark = self.names.len();
+        let mut lets = Vec::new();
+        let mut height = 0;
+        while self.input.take("let") {
+            if self.names.len() >= MAX_SLOTS {
+                return Err(self
+                    .input
+                    .error("at most 512 parameter and local slots are supported"));
+            }
+            let name = self.input.name()?.to_owned();
+            if self.input.take(":") {
+                self.input.expect("i32")?;
+            }
+            self.input.expect("=")?;
+            // The old binding is still visible throughout the initializer.
+            let init = self.expr(depth + 1, 0)?;
+            self.input.expect(";")?;
+            height = height.max(init.height);
+            lets.push((self.names.len(), init.value));
+            self.names.push(name);
+            self.slots = self.slots.max(self.names.len());
+        }
+        let tail = self.expr(depth, 0)?;
+        self.input.expect("}")?;
+        self.names.truncate(mark);
+        if lets.is_empty() {
+            return Ok(tail);
+        }
+        self.tree(
+            Expr::Block {
+                lets,
+                tail: Box::new(tail.value),
+            },
+            1 + height.max(tail.height),
+        )
+    }
+
+    fn expr(&mut self, depth: usize, min_prec: u8) -> Parsed<Tree> {
+        if depth >= LIMIT {
+            return Err(self.input.error("expression nesting limit (64) exceeded"));
+        }
+        let mut lhs = self.atom(depth)?;
+        loop {
+            let (op, prec) = match self.input.token().text {
+                "+" => (BinOp::Add, 1),
+                "-" => (BinOp::Sub, 1),
+                "*" => (BinOp::Mul, 2),
+                _ => break,
+            };
+            if prec < min_prec {
+                break;
+            }
+            self.input.i += 1;
+            let rhs = self.expr(depth + 1, prec + 1)?;
+            let height = 1 + lhs.height.max(rhs.height);
+            lhs = self.tree(
+                Expr::Binary {
+                    left: Box::new(lhs.value),
+                    op,
+                    right: Box::new(rhs.value),
+                },
+                height,
+            )?;
+        }
+        Ok(lhs)
+    }
+
+    fn atom(&mut self, depth: usize) -> Parsed<Tree> {
+        if self.input.take("{") {
+            return self.block(depth + 1);
         }
         if self.input.take("if") {
             let (left, op, right) = self.condition(depth + 1)?;
             self.input.expect("{")?;
-            let yes = self.expr(depth + 1)?;
-            self.input.expect("}")?;
+            let yes = self.block(depth + 1)?;
             self.input.expect("else")?;
             self.input.expect("{")?;
-            let no = self.expr(depth + 1)?;
-            self.input.expect("}")?;
-            return Ok(Expr::If {
-                left: Box::new(left),
-                op,
-                right: Box::new(right),
-                yes: Box::new(yes),
-                no: Box::new(no),
-            });
+            let no = self.block(depth + 1)?;
+            let height = 1 + left.height.max(right.height).max(yes.height).max(no.height);
+            return self.tree(
+                Expr::If {
+                    left: Box::new(left.value),
+                    op,
+                    right: Box::new(right.value),
+                    yes: Box::new(yes.value),
+                    no: Box::new(no.value),
+                },
+                height,
+            );
         }
         if self.input.take("(") {
-            let value = self.expr(depth + 1)?;
+            let value = self.expr(depth + 1, 0)?;
             self.input.expect(")")?;
             return Ok(value);
         }
         let first = self.input.token();
         let neg = self.input.take("-");
-        if neg || first.text.starts_with(|c: char| c.is_ascii_digit()) {
-            let digits = self.input.token().text;
-            if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        let digits = self.input.token().text;
+        // Parse the sign together with a literal to admit -2147483648.
+        if digits.starts_with(|c: char| c.is_ascii_digit()) {
+            if !digits.bytes().all(|c| c.is_ascii_digit()) {
                 return Err(self.input.error("expected decimal digits without suffix"));
             }
             let number = if neg {
@@ -276,14 +388,21 @@ impl Body<'_, '_> {
                 diagnostic(self.input.src, first.offset, "integer outside i32 range")
             })?;
             self.input.i += 1;
-            return Ok(Expr::Lit(n));
+            return self.tree(Expr::Lit(n), 1);
+        }
+        if neg {
+            if digits == "-" {
+                return Err(self.input.error("parenthesize nested unary negation"));
+            }
+            let value = self.expr(depth + 1, 3)?;
+            return self.tree(Expr::Neg(Box::new(value.value)), value.height + 1);
         }
         let name = self.input.name()?;
-        if let Some(i) = self.params.iter().position(|p| p == name) {
+        if let Some(i) = self.names.iter().rposition(|p| p == name) {
             if self.input.token().text == "(" {
-                return Err(self.input.error("cannot call an i32 parameter"));
+                return Err(self.input.error("cannot call an i32 binding"));
             }
-            return Ok(Expr::Param(i));
+            return self.tree(Expr::Param(i), 1);
         }
         let &(callee, arity) = self.symbols.get(name).ok_or_else(|| {
             diagnostic(
@@ -294,13 +413,16 @@ impl Body<'_, '_> {
         })?;
         self.input.expect("(")?;
         let mut args = Vec::new();
+        let mut height = 0;
         while !self.input.take(")") {
             if args.len() == arity {
                 return Err(self
                     .input
                     .error(&format!("too many arguments for `{name}`")));
             }
-            args.push(self.expr(depth + 1)?);
+            let arg = self.expr(depth + 1, 0)?;
+            height = height.max(arg.height);
+            args.push(arg.value);
             if !self.input.take(",") {
                 self.input.expect(")")?;
                 break;
@@ -317,14 +439,14 @@ impl Body<'_, '_> {
             ));
         }
         self.calls.push(callee);
-        Ok(Expr::Call(callee, args))
+        self.tree(Expr::Call(callee, args), height + 1)
     }
 
-    fn condition(&mut self, mut depth: usize) -> Parsed<(Expr, Cmp, Expr)> {
+    fn condition(&mut self, mut depth: usize) -> Parsed<(Tree, Cmp, Tree)> {
         // Distinguish `if (a) > b` from `if (a > b)` without backtracking.
         let mut wrappers = 0;
         while self.input.token().text == "(" {
-            if depth >= 64 {
+            if depth >= LIMIT {
                 return Err(self.input.error("condition nesting limit (64) exceeded"));
             }
             let mut level = 0;
@@ -350,7 +472,7 @@ impl Body<'_, '_> {
             depth += 1;
             wrappers += 1;
         }
-        let left = self.expr(depth)?;
+        let left = self.expr(depth, 0)?;
         let op = match self.input.token().text {
             "==" => Cmp::Eq,
             "!=" => Cmp::Ne,
@@ -361,7 +483,7 @@ impl Body<'_, '_> {
             _ => return Err(self.input.error("expected an i32 comparison in `if`")),
         };
         self.input.i += 1;
-        let right = self.expr(depth)?;
+        let right = self.expr(depth, 0)?;
         for _ in 0..wrappers {
             self.input.expect(")")?;
         }
@@ -401,16 +523,17 @@ pub fn parse(source: &str) -> Parsed<Vec<Function>> {
                 tokens: &tokens,
                 i: s.body_start,
             },
-            params: &s.params,
+            names: s.params.clone(),
+            slots: s.params.len(),
             symbols: &symbols,
             calls: &mut calls[i],
         };
-        let body = parser.expr(0)?;
-        parser.input.expect("}")?;
+        let body = parser.block(0)?.value;
         functions.push(Function {
             name: s.name.clone(),
             export: s.export,
             params: s.params.clone(),
+            slots: parser.slots,
             body,
         });
     }
@@ -496,7 +619,7 @@ mod tests {
             "fn f()->i32{g()} fn g()->i32{f()}",
             "fn f()->i32{if 1 {2} else {3}}",
             "fn f()->u32{0}",
-            "fn f()->i32{1 + 2}",
+            "fn f()->i32{1 / 2}",
             "fn f()->i32{1",
             "fn f()->i32{if 1 > 0 {2}}",
             "fn if()->i32{1}",
@@ -509,5 +632,92 @@ mod tests {
     fn bounded_expression_depth() {
         let expr = format!("{}0{}", "(".repeat(200), ")".repeat(200));
         assert!(parse(&format!("fn f()->i32{{{expr}}}")).is_err());
+    }
+
+    #[test]
+    fn shadowing_starts_after_the_initializer() {
+        let f = parse("fn f(x:i32)->i32 { let x:i32=x; let x=x; x }").unwrap();
+        assert_eq!(f[0].slots, 3);
+        let Expr::Block { lets, tail } = &f[0].body else {
+            panic!("expected local bindings")
+        };
+        assert!(matches!(
+            lets.as_slice(),
+            [(1, Expr::Param(0)), (2, Expr::Param(1))]
+        ));
+        assert!(matches!(**tail, Expr::Param(2)));
+    }
+
+    #[test]
+    fn slots_are_reused_across_sibling_scopes() {
+        let f = parse(
+            "fn f(x:i32)->i32 {
+            let y = {let z = x; z};
+            if (x * 2 + 1 >= y) {let x=-y; x} else {let y=x; y}
+        }",
+        )
+        .unwrap();
+        assert_eq!(f[0].slots, 3);
+        let Expr::Block { tail, .. } = &f[0].body else {
+            panic!("expected a block")
+        };
+        let Expr::If { yes, no, .. } = &**tail else {
+            panic!("expected a branch")
+        };
+        for arm in [yes, no] {
+            let Expr::Block { lets, tail } = &**arm else {
+                panic!("expected a branch scope")
+            };
+            assert_eq!(lets[0].0, 2);
+            assert!(matches!(**tail, Expr::Param(2)));
+        }
+    }
+
+    #[test]
+    fn binary_precedence_and_associativity() {
+        let f = parse("fn f(x:i32)->i32 { -x - 3 - 2 * (x+1) }").unwrap();
+        let Expr::Binary {
+            op: BinOp::Sub,
+            left,
+            right,
+        } = &f[0].body
+        else {
+            panic!("expected subtraction")
+        };
+        assert!(
+            matches!(&**left,Expr::Binary{op:BinOp::Sub,left,..} if matches!(**left, Expr::Neg(_)))
+        );
+        assert!(
+            matches!(&**right,Expr::Binary{op:BinOp::Mul,right,..} if matches!(**right,Expr::Binary{op:BinOp::Add,..}))
+        );
+    }
+
+    #[test]
+    fn reject_invalid_bindings_and_scope_leaks() {
+        for body in [
+            "let x=x; x",
+            "let mut x=0; x",
+            "let x:u32=0; x",
+            "let x; x",
+            "let x=1 x",
+            "let x=1;",
+            "let x=1; x=2; x",
+            "let x=1; x()",
+            "let y={let x=1;x};x",
+            "if 1>0{let x=1;x}else{x}",
+            "let x=2; x +",
+        ] {
+            assert!(parse(&format!("fn f()->i32{{{body}}}")).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn left_associative_chains_and_slot_counts_are_bounded() {
+        let terms = "1+".repeat(5000);
+        assert!(parse(&format!("fn f()->i32{{{terms}1}}")).is_err());
+        let bindings = "let x=1;".repeat(512);
+        let f = parse(&format!("fn f()->i32{{{bindings}x}}")).unwrap();
+        assert_eq!(f[0].slots, 512);
+        assert!(parse(&format!("fn f(y:i32)->i32{{{bindings}x}}")).is_err());
     }
 }

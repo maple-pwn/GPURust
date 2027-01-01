@@ -60,11 +60,14 @@ A silent `cmp` and a printed `42` mean the two files match and the linked progra
 | Part | Current scope |
 | --- | --- |
 | Functions | Private functions and explicit unmangled C exports, 0–6 named i32 arguments and one i32 result |
-| Expressions | Decimal i32 literals, parameters, direct calls, parentheses and if/else with six signed comparisons |
+| Expressions | Signed decimal i32 values, +, -, *, unary negation, direct calls, parentheses and if/else with six signed comparisons |
+| Bindings | Immutable `let`, optional `: i32`, shadowing, lexical blocks and branch-local scopes |
 | Structure | Forward calls, nested calls, line and nested block comments, ASCII names |
 | Output | One Linux x86-64 System V ELF relocatable file with local and global symbols |
 
-Expressions have a nesting limit of 64. Recursive call graphs, arithmetic, local declarations, macros, traits, references, ownership and general Rust libraries are outside this prototype. Its grammar and diagnostics cover only the stated subset. Use trusted input and inspect generated code before using it in a wider program.
+Try [score.rs](examples/score.rs) in place of max.rs for a complete example with local bindings, arithmetic and calls. It links to the same C harness and also prints `42`.
+
+Integer operations wrap modulo 2³² and comparisons use signed i32 values. Tests use `rustc -C overflow-checks=off`. We do not implement rustc's compile-time overflow lints. Expression depth is limited to 64 and each function can reserve up to 512 parameter and local slots. Recursive call graphs, mutable bindings, division, macros, traits, references, ownership and general Rust libraries are outside this prototype. Its grammar and diagnostics cover only the stated subset. Use trusted input and inspect generated code before using it in a wider program.
 
 ## Development
 
@@ -72,7 +75,7 @@ Expressions have a nesting limit of 64. Recursive call graphs, arithmetic, local
 bash scripts/check.sh
 ```
 
-This needs Python 3.9+, rustfmt, Clippy and a C toolchain. The [differential suite](tests/differential.py) compares 32 exported functions on 2,538 inputs against rustc and an independent Python reference. It covers signed limits, all six argument registers, nested calls and both sides of comparisons. Use `bash scripts/check.sh --cuda` to also compare CPU and CUDA objects byte for byte and execute both. Tests compile and run only generated fixtures and the bundled example.
+This needs Python 3.9+, rustfmt, Clippy and a C toolchain. The [differential suite](tests/differential.py) compares 65 exported functions on 5,301 inputs against rustc and an independent Python reference. It covers signed limits, all six argument registers, nested calls and both sides of comparisons. Use `bash scripts/check.sh --cuda` to also compare CPU and CUDA objects byte for byte and execute both. Tests compile and run only generated fixtures and the bundled example.
 
 The [closure experiment](research/README.md) explains why measuring task granularity matters. Replay its 7,194 queries with Python 3.9+ and no GPU.
 
