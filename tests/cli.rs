@@ -58,6 +58,84 @@ fn check_is_read_only_and_source_cannot_be_output() {
     assert_eq!(fs::read_to_string(&src).unwrap(), original);
 }
 
+#[test]
+fn unknown_name_reports_excerpt_and_caret_without_output() {
+    let work = scratch("excerpt");
+    let src = work.0.join("bad.rs");
+    let out = work.0.join("bad.o");
+    fs::write(&src, "fn f() -> i32 {\n\tmissing()\n}\n").unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_gpurust"))
+        .arg(&src)
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    assert!(!out.exists());
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains(":2:2: unknown name `missing`"), "{stderr}");
+    assert!(stderr.contains("  |\n2 | \tmissing()\n  | \t^"), "{stderr}");
+}
+
+#[test]
+fn missing_closing_brace_reports_excerpt_and_caret() {
+    let work = scratch("unclosed");
+    let src = work.0.join("unclosed.rs");
+    let out = work.0.join("unclosed.o");
+    fs::write(&src, "fn f() -> i32 {\n").unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_gpurust"))
+        .arg(&src)
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    assert!(!out.exists());
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.contains(":2:1: expected `}` to close function"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("  |\n2 |\n  | ^"), "{stderr}");
+
+    fs::write(&src, "fn f() -> i32 {").unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_gpurust"))
+        .arg(&src)
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    assert!(!out.exists());
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.contains(":1:16: expected `}` to close function"),
+        "{stderr}"
+    );
+    let expected = format!("1 | fn f() -> i32 {{\n  | {}^", " ".repeat(15));
+    assert!(stderr.contains(&expected), "{stderr}");
+}
+
+#[test]
+fn excerpt_aligns_non_ascii_comment() {
+    let work = scratch("unicode");
+    let src = work.0.join("comment.rs");
+    let out = work.0.join("comment.o");
+    fs::write(&src, "fn f() -> i32 {\n  /* 注 */ missing()\n}\n").unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_gpurust"))
+        .arg(&src)
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    assert!(!out.exists());
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains(":2:11: unknown name `missing`"), "{stderr}");
+    let expected = format!("2 |   /* 注 */ missing()\n  | {}^", " ".repeat(11));
+    assert!(stderr.contains(&expected), "{stderr}");
+}
+
 #[cfg(not(feature = "cuda"))]
 #[test]
 fn a_cpu_only_build_does_not_silently_emulate_cuda() {

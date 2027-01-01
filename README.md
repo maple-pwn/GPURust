@@ -62,7 +62,7 @@ A silent `cmp` and a printed `42` mean the two files match and the linked progra
 | Part | Current scope |
 | --- | --- |
 | Functions | Private functions and explicit unmangled C exports, 0–6 named i32 arguments and one i32 result |
-| Expressions | Signed decimal i32 values, +, -, *, unary negation, direct calls, parentheses and if/else with six signed comparisons |
+| Expressions | Signed decimal i32 values with underscore digit separators, +, -, *, unary negation, direct calls, parentheses and if/else with six signed comparisons |
 | Bindings | Immutable `let`, optional `: i32`, shadowing, lexical blocks and branch-local scopes |
 | Structure | Forward calls, nested calls, line and nested block comments, ASCII names |
 | Output | One Linux x86-64 System V ELF relocatable file with local and global symbols |
