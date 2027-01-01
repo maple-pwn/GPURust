@@ -8,6 +8,9 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 python3 research/replay.py
+for run in layout release; do
+    python3 scripts/bench.py --report "research/rtx5070-$run.csv" --sizes 1 128 2048 16384
+done
 cargo build --locked --release
 target/release/gpurust --check examples/max.rs
 target/release/gpurust examples/max.rs -o "$work/max.o"

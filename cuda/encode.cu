@@ -151,6 +151,14 @@ template <class T> struct DeviceBuffer {
   DeviceBuffer(const DeviceBuffer &) = delete;
   DeviceBuffer &operator=(const DeviceBuffer &) = delete;
 };
+struct Events {
+  cudaEvent_t marks[4] = {};
+  ~Events() {
+    for (auto mark : marks)
+      if (mark)
+        cudaEventDestroy(mark);
+  }
+};
 } // namespace
 
 #define CHECK(call)                                                            \
@@ -160,7 +168,7 @@ template <class T> struct DeviceBuffer {
       return cudaGetErrorString(e);                                            \
   } while (0)
 extern "C" const char *gp_emit(const Row *rows, U count, U *bounds, U nb,
-                               Byte *out, U capacity) {
+                               Byte *out, U capacity, float *profile_ms) {
   if (count == 0 || nb < 2 || nb > count || uint64_t(count) * 11 > capacity ||
       capacity > INT32_MAX)
     return "invalid instruction stream bounds";
@@ -177,8 +185,16 @@ extern "C" const char *gp_emit(const Row *rows, U count, U *bounds, U nb,
   CHECK(cub::DeviceScan::ExclusiveSum(nullptr, temp, offsets.ptr, offsets.ptr,
                                       int(count + 1)));
   CHECK(cudaMalloc(&scratch.ptr, temp));
+  Events events;
+  if (profile_ms) {
+    for (auto &mark : events.marks)
+      CHECK(cudaEventCreate(&mark));
+    CHECK(cudaEventRecord(events.marks[0]));
+  }
   CHECK(cudaMemcpy(input.ptr, rows, bytes, cudaMemcpyHostToDevice));
   CHECK(cudaMemcpy(functions.ptr, bounds, fb, cudaMemcpyHostToDevice));
+  if (profile_ms)
+    CHECK(cudaEventRecord(events.marks[1]));
   measure<<<(count + 128) / 128, 128>>>(input.ptr, count, offsets.ptr);
   CHECK(cudaGetLastError());
   CHECK(cub::DeviceScan::ExclusiveSum(scratch.ptr, temp, offsets.ptr,
@@ -186,9 +202,18 @@ extern "C" const char *gp_emit(const Row *rows, U count, U *bounds, U nb,
   encode<<<(count + 127) / 128, 128>>>(input.ptr, count, offsets.ptr,
                                        functions.ptr, nb, result.ptr);
   CHECK(cudaGetLastError());
+  if (profile_ms)
+    CHECK(cudaEventRecord(events.marks[2]));
   CHECK(cudaMemcpy(bounds, functions.ptr, fb, cudaMemcpyDeviceToHost));
   if (bounds[nb - 1] > capacity)
     return "text exceeds output capacity";
   CHECK(cudaMemcpy(out, result.ptr, bounds[nb - 1], cudaMemcpyDeviceToHost));
+  if (profile_ms) {
+    CHECK(cudaEventRecord(events.marks[3]));
+    CHECK(cudaEventSynchronize(events.marks[3]));
+    for (int i = 0; i < 3; ++i)
+      CHECK(cudaEventElapsedTime(profile_ms + i, events.marks[i],
+                                 events.marks[i + 1]));
+  }
   return nullptr;
 }
