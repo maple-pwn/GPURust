@@ -384,14 +384,18 @@ impl Body<'_, '_> {
         let digits = self.input.token().text;
         // Parse the sign together with a literal to admit -2147483648.
         if digits.starts_with(|c: char| c.is_ascii_digit()) {
-            if !digits.bytes().all(|c| c.is_ascii_digit()) {
+            // Match rustc's decimal literal grammar: digits with optional
+            // underscore separators after the first digit. Suffixes and
+            // other bases remain outside the supported subset.
+            if !digits
+                .bytes()
+                .skip(1)
+                .all(|c| c.is_ascii_digit() || c == b'_')
+            {
                 return Err(self.input.error("expected decimal digits without suffix"));
             }
-            let number = if neg {
-                format!("-{digits}")
-            } else {
-                digits.to_owned()
-            };
+            let clean: String = digits.chars().filter(|&c| c != '_').collect();
+            let number = if neg { format!("-{clean}") } else { clean };
             let n = number.parse::<i32>().map_err(|_| {
                 diagnostic(self.input.src, first.offset, "integer outside i32 range")
             })?;
@@ -604,6 +608,43 @@ mod tests {
         for n in ["2147483648", "-2147483649", "12u8", "--2"] {
             assert!(parse(&format!("fn f()->i32{{{n}}}")).is_err());
         }
+    }
+
+    #[test]
+    fn decimal_literals_accept_underscore_separators() {
+        for (literal, value) in [
+            ("1_000", 1000),
+            ("1__000", 1000),
+            ("1_", 1),
+            ("2_147_483_647", i32::MAX),
+            ("-2_147_483_648", i32::MIN),
+        ] {
+            let f = parse(&format!("fn f()->i32{{{literal}}}")).unwrap();
+            assert!(
+                matches!(&f[0].body, Expr::Lit(n) if *n == value),
+                "{literal}"
+            );
+        }
+        for bad in [
+            "2_147_483_648",
+            "-2_147_483_649",
+            "1_000u8",
+            "1_000x",
+            "1_a",
+        ] {
+            assert!(parse(&format!("fn f()->i32{{{bad}}}")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn underscore_identifiers_stay_distinct_from_literals() {
+        let f = parse("fn f(_1:i32)->i32{_1}").unwrap();
+        assert!(matches!(&f[0].body, Expr::Param(0)));
+        let err = parse("fn f()->i32{_1}").unwrap_err();
+        assert!(err.starts_with("1:13: unknown name `_1`"), "{err}");
+        assert!(parse("fn f()->i32{-_1}")
+            .unwrap_err()
+            .contains("unknown name `_1`"));
     }
 
     #[test]
