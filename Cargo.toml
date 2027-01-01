@@ -9,4 +9,5 @@ repository = "https://github.com/maple-pwn/GPURust"
 autoexamples = false
 publish = false
 
-[dependencies]
+[features]
+cuda = []

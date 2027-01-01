@@ -1,0 +1,30 @@
+# From a Rust expression to ELF
+
+The experiment starts from a testable question. Can the compiler give many independent workers enough information to write machine code without sharing a mutable cursor?
+
+## Layout before emission
+
+1. The lexer handles nested comments and records source offsets. A signature pass assigns function IDs before checking the bodies. The second pass resolves calls, checks arity and rejects cyclic call graphs.
+2. The lowering pass walks each expression. Results go into EAX. Six System V argument registers are saved in a 48-byte frame. The compiler pushes pending operands and previously evaluated arguments, so a nested call may overwrite any caller-saved register. An odd number of pending 8-byte values requires one padding slot at a call.
+3. Each row contains three unsigned 32-bit fields, an opcode, an operand and a byte offset. All control transfers have fixed widths. An exclusive prefix sum of widths fixes the layout in source order. A branch operand identifies another row. Both backends independently compute the signed displacement from the end of the instruction.
+4. The host writer places the bytes in one ELF64 text section. All targets lie within it. Local and exported function symbols are listed separately. The empty GNU stack note requests a non-executable stack.
+
+For a call at byte 20 targeting byte 8, the instruction is five bytes long. Both encoders must store −17 as the relative displacement. Moving the text section preserves this difference.
+
+## Division of work
+
+| Stage | Default | With --cuda |
+| --- | --- | --- |
+| Lexing, signatures, resolution, expression checking | CPU | CPU |
+| Lowering and prefix sum | CPU | CPU |
+| Instruction encoding and relative displacements | Rust on CPU | CUDA kernel |
+| ELF headers, symbols and output | CPU | CPU |
+| Final link | System linker | System linker |
+
+The CUDA path copies one contiguous row array to device memory. Blocks have 128 threads and each thread emits one record. The program copies the entire text section back synchronously. There is no per-function launch and no fallback to a hidden host encoder.
+
+## Limits and next measurements
+
+The device currently writes only a few bytes per row. Launch and copy costs can dominate. Record cold startup, steady-state elapsed time, bytes moved, launch count and source-to-object wall time separately. Compare both paths on identical programs and report negative results. The [closure replay](../research/README.md) is an earlier measurement of scheduling granularity, separate from this object writer.
+
+The longer-term plan is to compare local execution, warp sharing, block-level batching and global merging. Moving additional stages to the device requires demonstrable savings in work or dependency depth after accounting for synchronization and allocation costs. Generic Rust, borrow checking and incremental compilation remain open research directions.
