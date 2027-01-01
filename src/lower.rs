@@ -36,7 +36,6 @@ fn branch(c: Cmp) -> u32 {
 pub struct Row {
     pub op: u32,
     pub arg: u32,
-    pub offset: u32,
 }
 impl Row {
     fn width(&self) -> u32 {
@@ -70,7 +69,7 @@ struct Builder {
 impl Builder {
     fn emit(&mut self, op: u32, arg: u32) -> usize {
         let id = self.rows.len();
-        self.rows.push(Row { op, arg, offset: 0 });
+        self.rows.push(Row { op, arg });
         id
     }
     fn patch_here(&mut self, id: usize) {
@@ -152,13 +151,24 @@ impl Builder {
     }
 }
 
-pub struct Plan<'a> {
+// The transfer format carries no host-computed byte positions. A single
+// sentinel follows the function start row indices.
+pub struct Program<'a> {
     pub rows: Vec<Row>,
+    pub starts: Vec<u32>,
+    functions: &'a [Function],
+}
+
+pub struct Plan<'a> {
+    pub rows: &'a [Row],
+    pub offsets: Vec<u32>,
     pub symbols: Vec<(&'a str, usize, usize, bool)>,
     pub size: usize,
 }
 
-pub fn plan(functions: &[Function]) -> Result<Plan<'_>, String> {
+pub const MAX_ROW_BYTES: usize = 11;
+
+pub fn lower(functions: &[Function]) -> Result<Program<'_>, String> {
     let mut b = Builder::default();
     let mut starts = Vec::new();
     for f in functions {
@@ -172,31 +182,58 @@ pub fn plan(functions: &[Function]) -> Result<Plan<'_>, String> {
         b.expression(&f.body, 0);
         b.emit(RET, 0);
     }
-    let mut size = 0u32;
-    for r in &mut b.rows {
-        if r.op == CALL {
-            r.arg = starts[r.arg as usize] as u32;
+    // Bound the allocation and the worst-case signed relative jump before
+    // any row IDs enter the backend. No width scan is needed for this check.
+    if b.rows.is_empty() || b.rows.len() > i32::MAX as usize / MAX_ROW_BYTES {
+        return Err("empty or oversized instruction stream".into());
+    }
+    for row in &mut b.rows {
+        if row.op == CALL {
+            row.arg = starts[row.arg as usize] as u32;
         }
-        r.offset = size;
-        size = size
-            .checked_add(r.width())
-            .filter(|n| *n <= i32::MAX as u32)
-            .ok_or("text exceeds the rel32 range")?;
     }
-    let size = size as usize;
-    let mut symbols = Vec::new();
-    for (i, f) in functions.iter().enumerate() {
-        let begin = b.rows[starts[i]].offset as usize;
-        let end = starts
-            .get(i + 1)
-            .map_or(size, |&j| b.rows[j].offset as usize);
-        symbols.push((f.name.as_str(), begin, end - begin, f.export));
-    }
-    Ok(Plan {
+    starts.push(b.rows.len());
+    Ok(Program {
         rows: b.rows,
-        symbols,
-        size,
+        starts: starts.into_iter().map(|i| i as u32).collect(),
+        functions,
     })
+}
+
+impl<'a> Program<'a> {
+    pub fn symbols(&self, bounds: &[u32]) -> Vec<(&'a str, usize, usize, bool)> {
+        assert_eq!(bounds.len(), self.functions.len() + 1);
+        self.functions
+            .iter()
+            .zip(bounds.windows(2))
+            .map(|(f, w)| {
+                (
+                    f.name.as_str(),
+                    w[0] as usize,
+                    (w[1] - w[0]) as usize,
+                    f.export,
+                )
+            })
+            .collect()
+    }
+
+    // Only the CPU encoder and inspection mode materialize a CPU layout.
+    pub fn layout(&self) -> Plan<'_> {
+        let mut offsets = Vec::with_capacity(self.rows.len() + 1);
+        let mut size = 0;
+        for row in &self.rows {
+            offsets.push(size);
+            size += row.width();
+        }
+        offsets.push(size);
+        let bounds: Vec<_> = self.starts.iter().map(|&i| offsets[i as usize]).collect();
+        Plan {
+            rows: &self.rows,
+            offsets,
+            symbols: self.symbols(&bounds),
+            size: size as usize,
+        }
+    }
 }
 
 impl Plan<'_> {
@@ -204,9 +241,9 @@ impl Plan<'_> {
         let mut output = Vec::with_capacity(self.size);
         // Register numbers for RDI, RSI, RDX, RCX, R8, R9 (low three bits).
         let reg = [7u8, 6, 2, 1, 0, 1];
-        for r in &self.rows {
+        for (id, r) in self.rows.iter().enumerate() {
             let i = r.arg as usize;
-            debug_assert_eq!(output.len(), r.offset as usize);
+            debug_assert_eq!(output.len(), self.offsets[id] as usize);
             match r.op {
                 FRAME => {
                     output.extend([0x55, 0x48, 0x89, 0xe5, 0x48, 0x81, 0xec]);
@@ -254,7 +291,7 @@ impl Plan<'_> {
                             [0x85, 0x84, 0x8d, 0x8f, 0x8e, 0x8c][(r.op - 8) as usize],
                         ]),
                     }
-                    let delta = self.rows[i].offset as i32 - (r.offset + r.width()) as i32;
+                    let delta = self.offsets[i] as i32 - self.offsets[id + 1] as i32;
                     output.extend(delta.to_le_bytes());
                 }
                 RET => output.extend([0xc9, 0xc3]),
@@ -283,7 +320,8 @@ mod tests {
         }
         code.push_str("v31-v32}");
         let f = parse(&code).unwrap();
-        let p = plan(&f).unwrap();
+        let program = lower(&f).unwrap();
+        let p = program.layout();
         let text = p.encode();
         assert_eq!(p.rows[0].arg, 144);
         assert!(text.windows(3).any(|b| b == [0x8b, 0x45, 0x80]));
@@ -295,13 +333,14 @@ mod tests {
     #[test]
     fn offsets_and_calls_are_resolved() {
         let f = parse("fn a()->i32{b(3)} fn b(x:i32)->i32{if x>0{x}else{-1}}").unwrap();
-        let p = plan(&f).unwrap();
+        let program = lower(&f).unwrap();
+        let p = program.layout();
         let bytes = p.encode();
-        for row in &p.rows {
+        for (id, row) in p.rows.iter().enumerate() {
             if matches!(row.op, CALL | 8..=13 | JUMP) {
-                let end = (row.offset + row.width()) as usize;
+                let end = p.offsets[id + 1] as usize;
                 let delta = i32::from_le_bytes(bytes[end - 4..end].try_into().unwrap());
-                assert_eq!(end as i32 + delta, p.rows[row.arg as usize].offset as i32);
+                assert_eq!(end as i32 + delta, p.offsets[row.arg as usize] as i32);
             }
         }
         assert_eq!(p.symbols[1].1, p.symbols[0].2);

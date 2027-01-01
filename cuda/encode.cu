@@ -1,15 +1,16 @@
-// One thread emits one complete instruction record. Host layout fixes
-// byte ranges, but the device resolves branches and encodes operands.
+// Layout and encoding share the same device-resident row stream. No byte
+// positions are supplied by the host.
 #include <cstdint>
+#include <cub/device/device_scan.cuh>
 #include <cuda_runtime.h>
 
 namespace {
 using U = uint32_t;
 using Byte = uint8_t;
 struct Row {
-  U op, arg, offset;
+  U op, arg;
 };
-static_assert(sizeof(Row) == 12);
+static_assert(sizeof(Row) == 8);
 
 __device__ void put32(Byte *out, U word) {
   // Instructions can start at unaligned addresses.
@@ -17,13 +18,39 @@ __device__ void put32(Byte *out, U word) {
     out[i] = Byte(word >> (8 * i));
 }
 
-__global__ void encode(const Row *rows, U count, Byte *text) {
+// Match the CPU reference independently. The last zero-width sentinel
+// becomes the total text size after the exclusive scan.
+__global__ void measure(const Row *rows, U count, U *offsets) {
   const U i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i == count) {
+    offsets[i] = 0;
+    return;
+  }
+  if (i > count)
+    return;
+  const Row r = rows[i];
+  constexpr U widths[] = {11, 4, 3, 5, 1, 1, 5, 3, 6, 6, 6,
+                          6,  6, 6, 5, 2, 3, 3, 5, 4, 2};
+  U width = widths[r.op];
+  if (r.op == 5 && r.arg >= 4)
+    ++width;
+  if ((r.op == 2 || r.op == 16) && r.arg >= 32)
+    width += 3;
+  offsets[i] = width;
+}
+
+__global__ void encode(const Row *rows, U count, const U *offsets, U *bounds,
+                       U nb, Byte *text) {
+  const U i = blockIdx.x * blockDim.x + threadIdx.x;
+  // Each thread reads and updates one disjoint boundary. The number
+  // of functions plus the sentinel never exceeds the number of rows.
+  if (i < nb)
+    bounds[i] = offsets[bounds[i]];
   if (i >= count)
     return;
   const Row r = rows[i];
   const U a = r.arg;
-  Byte *dst = text + r.offset;
+  Byte *dst = text + offsets[i];
   constexpr Byte regs[] = {7, 6, 2, 1, 0, 1};
   constexpr Byte inverse[] = {0x85, 0x84, 0x8d, 0x8f, 0x8e, 0x8c};
   switch (r.op) {
@@ -90,7 +117,7 @@ __global__ void encode(const Row *rows, U count, Byte *text) {
   case 6:
   case 14: // call or unconditional jump, rel32
     dst[0] = r.op == 6 ? 0xe8 : 0xe9;
-    put32(dst + 1, rows[a].offset - (r.offset + 5));
+    put32(dst + 1, offsets[a] - offsets[i + 1]);
     break;
   case 7:
     dst[0] = 0x59;
@@ -105,7 +132,7 @@ __global__ void encode(const Row *rows, U count, Byte *text) {
   case 13:
     dst[0] = 0x0f;
     dst[1] = inverse[r.op - 8];
-    put32(dst + 2, rows[a].offset - (r.offset + 6));
+    put32(dst + 2, offsets[a] - offsets[i + 1]);
     break;
   case 15:
     dst[0] = 0xc9;
@@ -132,15 +159,36 @@ template <class T> struct DeviceBuffer {
     if (e != cudaSuccess)                                                      \
       return cudaGetErrorString(e);                                            \
   } while (0)
-extern "C" const char *gp_emit(const Row *rows, U count, Byte *out, U size) {
+extern "C" const char *gp_emit(const Row *rows, U count, U *bounds, U nb,
+                               Byte *out, U capacity) {
+  if (count == 0 || nb < 2 || nb > count || uint64_t(count) * 11 > capacity ||
+      capacity > INT32_MAX)
+    return "invalid instruction stream bounds";
   DeviceBuffer<Row> input;
-  DeviceBuffer<Byte> result;
+  DeviceBuffer<Byte> result, scratch;
+  DeviceBuffer<U> offsets, functions;
   const size_t bytes = sizeof(Row) * count;
+  const size_t fb = sizeof(U) * nb;
   CHECK(cudaMalloc(&input.ptr, bytes));
-  CHECK(cudaMalloc(&result.ptr, size));
+  CHECK(cudaMalloc(&result.ptr, capacity));
+  CHECK(cudaMalloc(&functions.ptr, fb));
+  CHECK(cudaMalloc(&offsets.ptr, sizeof(U) * (count + 1)));
+  size_t temp = 0;
+  CHECK(cub::DeviceScan::ExclusiveSum(nullptr, temp, offsets.ptr, offsets.ptr,
+                                      int(count + 1)));
+  CHECK(cudaMalloc(&scratch.ptr, temp));
   CHECK(cudaMemcpy(input.ptr, rows, bytes, cudaMemcpyHostToDevice));
-  encode<<<(count + 127) / 128, 128>>>(input.ptr, count, result.ptr);
+  CHECK(cudaMemcpy(functions.ptr, bounds, fb, cudaMemcpyHostToDevice));
+  measure<<<(count + 128) / 128, 128>>>(input.ptr, count, offsets.ptr);
   CHECK(cudaGetLastError());
-  CHECK(cudaMemcpy(out, result.ptr, size, cudaMemcpyDeviceToHost));
+  CHECK(cub::DeviceScan::ExclusiveSum(scratch.ptr, temp, offsets.ptr,
+                                      offsets.ptr, int(count + 1)));
+  encode<<<(count + 127) / 128, 128>>>(input.ptr, count, offsets.ptr,
+                                       functions.ptr, nb, result.ptr);
+  CHECK(cudaGetLastError());
+  CHECK(cudaMemcpy(bounds, functions.ptr, fb, cudaMemcpyDeviceToHost));
+  if (bounds[nb - 1] > capacity)
+    return "text exceeds output capacity";
+  CHECK(cudaMemcpy(out, result.ptr, bounds[nb - 1], cudaMemcpyDeviceToHost));
   return nullptr;
 }

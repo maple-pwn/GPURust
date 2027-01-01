@@ -56,9 +56,9 @@ fn run() -> Result<(), String> {
         println!("checked {} functions", functions.len());
         return Ok(());
     }
-    let plan = lower::plan(&functions)?;
+    let program = lower::lower(&functions)?;
     if dump {
-        let view = inspect::dump(&plan);
+        let view = inspect::dump(&program.layout());
         return match std::io::stdout().lock().write_all(view.as_bytes()) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
@@ -66,19 +66,20 @@ fn run() -> Result<(), String> {
         };
     }
     let path = output.ok_or(USAGE)?;
-    let text = if use_cuda {
+    let bytes = if use_cuda {
         #[cfg(feature = "cuda")]
         {
-            cuda::encode(&plan)?
+            let (text, bounds) = cuda::encode(&program)?;
+            elf::object(&text, &program.symbols(&bounds))?
         }
         #[cfg(not(feature = "cuda"))]
         {
             return Err("rebuild with cargo build --release --features cuda".into());
         }
     } else {
-        plan.encode()
+        let plan = program.layout();
+        elf::object(&plan.encode(), &plan.symbols)?
     };
-    let bytes = elf::object(&text, &plan.symbols)?;
     // Create a fresh sibling file. Atomic replacement also avoids writing
     // through hard links or leaving a half-written object after a failure.
     if path == input || (path.exists() && path.canonicalize().ok() == input.canonicalize().ok()) {

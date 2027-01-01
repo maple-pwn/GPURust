@@ -40,7 +40,7 @@ To follow the offsets and signed jumps before encoding, try `target/release/gpur
 
 ## Try CUDA emission
 
-The frontend, offset assignment and ELF writer run on the host. A CUDA thread encodes each instruction record directly into its assigned slice and computes relative call and branch offsets. This is an experimental split. We have not measured an end-to-end speedup.
+The host checks functions and lowers them to eight-byte records. CUDA computes instruction widths, scans them to assign offsets, resolves relative branches and emits machine code. The host writes ELF headers and symbols. This is an experimental split. We have not measured an end-to-end speedup.
 
 With an NVIDIA GPU and a compatible CUDA toolkit (tested with CUDA 12.9 on an RTX 5070), run the following in the repository after the CPU example. Set `CUDA_HOME` if needed. The default architecture is `native`. Override with `GPU_ARCH=sm_120` for the tested device.
 
