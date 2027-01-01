@@ -1,0 +1,12 @@
+[package]
+name = "gpurust"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Experimental compiler for a Rust subset targeting x86-64 ELF"
+license = "MIT"
+repository = "https://github.com/maple-pwn/GPURust"
+autoexamples = false
+publish = false
+
+[dependencies]

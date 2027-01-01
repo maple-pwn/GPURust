@@ -1,0 +1,76 @@
+//! Compile a single source file to one ELF relocatable object.
+mod elf;
+mod frontend;
+mod lower;
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+const USAGE: &str = "Usage: gpurust <input.rs> -o <output.o>\n       gpurust --check <input.rs>";
+
+fn run() -> Result<(), String> {
+    let mut input = None;
+    let mut output = None;
+    let mut check = false;
+    let mut args = env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--help" | "-h") => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            Some("--version" | "-V") => {
+                println!("gpurust {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            Some("--check") => check = true,
+            Some("-o") if output.is_none() => {
+                output = Some(PathBuf::from(args.next().ok_or(USAGE)?))
+            }
+            Some(x) if x.starts_with('-') => {
+                return Err(format!("unknown or duplicate option {x}\n{USAGE}"))
+            }
+            _ if input.is_none() => input = Some(PathBuf::from(arg)),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let input = input.ok_or(USAGE)?;
+    if check == output.is_some() {
+        return Err(USAGE.into());
+    }
+    let src = fs::read_to_string(&input).map_err(|e| format!("{}: {e}", input.display()))?;
+    let functions = frontend::parse(&src).map_err(|e| format!("{}:{e}", input.display()))?;
+    if check {
+        println!("checked {} functions", functions.len());
+        return Ok(());
+    }
+    let path = output.ok_or(USAGE)?;
+    let plan = lower::plan(&functions)?;
+    let text = plan.encode();
+    let bytes = elf::object(&text, &plan.symbols)?;
+    // Create a fresh sibling file. Atomic replacement also avoids writing
+    // through hard links or leaving a half-written object after a failure.
+    if path == input || (path.exists() && path.canonicalize().ok() == input.canonicalize().ok()) {
+        return Err("input and output must differ".into());
+    }
+    let tmp = path.with_file_name(format!(".gpurust-{}.tmp", std::process::id()));
+    use std::io::Write;
+    let mut file = fs::File::create_new(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    if let Err(err) = file.write_all(&bytes).and_then(|_| fs::rename(&tmp, &path)) {
+        let _ = fs::remove_file(tmp);
+        return Err(format!("{}: {err}", path.display()));
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("gpurust: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
