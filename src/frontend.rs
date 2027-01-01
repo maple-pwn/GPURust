@@ -298,7 +298,15 @@ impl Body<'_, '_> {
             self.names.push(name);
             self.slots = self.slots.max(self.names.len());
         }
-        let tail = self.expr(depth, 0)?;
+        // Rust treats an unparenthesized block or if at statement start
+        // as a complete statement. A trailing arithmetic operator cannot
+        // extend it here. Initializers and parenthesized expressions still
+        // use the ordinary precedence rules.
+        let tail = if matches!(self.input.token().text, "{" | "if") {
+            self.atom(depth)?
+        } else {
+            self.expr(depth, 0)?
+        };
         self.input.expect("}")?;
         self.names.truncate(mark);
         if lets.is_empty() {
@@ -625,6 +633,18 @@ mod tests {
             "fn if()->i32{1}",
         ] {
             assert!(parse(program).is_err(), "{program}");
+        }
+    }
+
+    #[test]
+    fn block_at_statement_start_requires_parentheses_before_arithmetic() {
+        for expr in ["if x>0 {1} else {2}", "{1}"] {
+            for op in ["+", "-", "*"] {
+                let check = |tail: &str| parse(&format!("fn f(x:i32)->i32{{{tail}}}"));
+                assert!(check(&format!("{expr} {op} 3")).is_err());
+                assert!(check(&format!("({expr}) {op} 3")).is_ok());
+                assert!(check(&format!("let y={expr} {op} 3; y")).is_ok());
+            }
         }
     }
 
