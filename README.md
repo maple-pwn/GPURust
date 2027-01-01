@@ -1,8 +1,10 @@
 # GPURust
 
+[简体中文](README.zh-CN.md) · [How it works](docs/architecture.md) · [Open tasks](https://github.com/maple-pwn/GPURust/issues)
+
 [![License MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-GPURust compiles a small subset of Rust into **linkable x86-64 ELF object files**. The goal is to measure which parts of a compiler can profit from GPU parallelism. The first implementation is a standalone CPU reference with a flat instruction layout.
+GPURust compiles a small subset of Rust into **linkable x86-64 ELF object files**. The goal is to measure which parts of a compiler can profit from GPU parallelism. Choose a portable CPU encoder or use CUDA to generate x86-64 instructions on an NVIDIA GPU. The resulting program runs on a CPU and needs no CUDA runtime.
 
 The compiler reads one source file, checks every function, resolves calls, generates machine instructions and writes the object directly. It does not invoke rustc, LLVM or an assembler on the input. Cargo builds the tool itself.
 
@@ -33,6 +35,25 @@ pub extern "C" fn compute() -> i32 {
 ```
 
 Check a file without emitting code with `target/release/gpurust --check examples/max.rs`. To inspect the result, run `readelf -s max.o` or `objdump -dr -Mintel max.o`.
+
+## Try CUDA emission
+
+The frontend, offset assignment and ELF writer run on the host. A CUDA thread encodes each instruction record directly into its assigned slice and computes relative call and branch offsets. This is an experimental split. We have not measured an end-to-end speedup.
+
+With an NVIDIA GPU and a compatible CUDA toolkit (tested with CUDA 12.9 on an RTX 5070), run the following in the repository after the CPU example. Set `CUDA_HOME` if needed. The default architecture is `native`. Override with `GPU_ARCH=sm_120` for the tested device.
+
+```sh
+export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
+export LD_LIBRARY_PATH="$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
+cargo test --features cuda
+cargo build --release --features cuda --locked
+target/release/gpurust --cuda examples/max.rs -o gpu.o
+cmp max.o gpu.o
+cc examples/main.c gpu.o -o gpu-demo
+./gpu-demo
+```
+
+A silent `cmp` and a printed `42` mean the two files match and the linked program behaved as expected. If the CUDA target is unavailable, the command fails explicitly. Rebuild without the feature for a CPU-only compiler without a CUDA dependency.
 
 ## Supported language
 
