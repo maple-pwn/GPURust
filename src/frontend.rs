@@ -1,0 +1,513 @@
+//! The supported grammar has one value type, i32. Collect all function
+//! signatures first so a call never needs the callee's body to be checked.
+
+use std::collections::HashMap;
+
+#[derive(Debug)]
+pub struct Function {
+    pub name: String,
+    pub export: bool,
+    pub params: Vec<String>,
+    pub body: Expr,
+}
+
+#[derive(Debug)]
+pub enum Expr {
+    Lit(i32),
+    Param(usize),
+    Call(usize, Vec<Expr>),
+    If {
+        left: Box<Expr>,
+        op: Cmp,
+        right: Box<Expr>,
+        yes: Box<Expr>,
+        no: Box<Expr>,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Cmp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+type Parsed<T> = Result<T, String>;
+
+#[derive(Clone, Copy)]
+struct Token<'s> {
+    text: &'s str,
+    offset: usize,
+}
+
+fn diagnostic(src: &str, offset: usize, msg: &str) -> String {
+    let prefix = &src[..offset];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = prefix.rsplit('\n').next().unwrap().chars().count() + 1;
+    format!("{line}:{col}: {msg}")
+}
+
+fn lex(src: &str) -> Parsed<Vec<Token<'_>>> {
+    let mut tokens = Vec::new();
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        let tail = &bytes[i..];
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if tail.starts_with(b"//") {
+            i += tail.iter().position(|&b| b == b'\n').unwrap_or(tail.len());
+            continue;
+        }
+        if tail.starts_with(b"/*") {
+            i += 2;
+            let mut level = 1;
+            while level > 0 {
+                if i == bytes.len() {
+                    return Err(diagnostic(src, start, "unterminated block comment"));
+                }
+                if bytes[i..].starts_with(b"/*") {
+                    level += 1;
+                    i += 2;
+                } else if bytes[i..].starts_with(b"*/") {
+                    level -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+        } else if tail.starts_with(b"\"C\"") {
+            i += 3;
+        } else if matches!(tail.get(..2), Some(b"->" | b"==" | b"!=" | b"<=" | b">=")) {
+            i += 2;
+        } else if b"(){}[]#,:<>-".contains(&bytes[i]) {
+            i += 1;
+        } else {
+            return Err(diagnostic(src, i, "unsupported character or literal"));
+        }
+        tokens.push(Token {
+            text: &src[start..i],
+            offset: start,
+        });
+    }
+    // A stable end marker keeps errors on truncated input at the correct column.
+    tokens.push(Token {
+        text: "",
+        offset: src.len(),
+    });
+    Ok(tokens)
+}
+
+struct Cursor<'a, 's> {
+    src: &'s str,
+    tokens: &'a [Token<'s>],
+    i: usize,
+}
+
+impl<'s> Cursor<'_, 's> {
+    fn token(&self) -> Token<'s> {
+        self.tokens[self.i]
+    }
+
+    fn error(&self, msg: &str) -> String {
+        diagnostic(self.src, self.token().offset, msg)
+    }
+
+    fn take(&mut self, s: &str) -> bool {
+        if self.token().text == s {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, s: &str) -> Parsed<()> {
+        if self.take(s) {
+            Ok(())
+        } else {
+            Err(self.error(&format!("expected `{s}`")))
+        }
+    }
+
+    fn name(&mut self) -> Parsed<&'s str> {
+        let s = self.token().text;
+        const RESERVED: &str = "as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while async await dyn abstract become box do final macro override priv typeof unsized virtual yield try gen _";
+        if !s.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
+            || RESERVED.split_ascii_whitespace().any(|kw| kw == s)
+        {
+            return Err(self.error("expected an ASCII identifier"));
+        }
+        self.i += 1;
+        Ok(s)
+    }
+
+    fn signature(&mut self) -> Parsed<Signature> {
+        let export = self.take("#");
+        if export {
+            for s in [
+                "[",
+                "unsafe",
+                "(",
+                "no_mangle",
+                ")",
+                "]",
+                "pub",
+                "extern",
+                "\"C\"",
+            ] {
+                self.expect(s)?;
+            }
+        }
+        self.expect("fn")?;
+        let at = self.token().offset;
+        let name = self.name()?.to_owned();
+        self.expect("(")?;
+        let mut params = Vec::new();
+        while !self.take(")") {
+            if params.len() == 6 {
+                return Err(self.error("at most six i32 parameters are supported"));
+            }
+            let pos = self.token().offset;
+            let id = self.name()?.to_owned();
+            if params.contains(&id) {
+                return Err(diagnostic(self.src, pos, "duplicate parameter"));
+            }
+            params.push(id);
+            self.expect(":")?;
+            self.expect("i32")?;
+            if !self.take(",") {
+                self.expect(")")?;
+                break;
+            }
+        }
+        self.expect("->")?;
+        self.expect("i32")?;
+        self.expect("{")?;
+        let body_start = self.i;
+        let mut braces = 1;
+        while braces > 0 {
+            match self.token().text {
+                "" => return Err(self.error("expected `}` to close function")),
+                "{" => braces += 1,
+                "}" => braces -= 1,
+                _ => {}
+            }
+            self.i += 1;
+        }
+        Ok(Signature {
+            name,
+            export,
+            params,
+            at,
+            body_start,
+        })
+    }
+}
+
+struct Signature {
+    name: String,
+    export: bool,
+    params: Vec<String>,
+    at: usize,
+    body_start: usize,
+}
+
+struct Body<'a, 's> {
+    input: Cursor<'a, 's>,
+    params: &'a [String],
+    symbols: &'a HashMap<String, (usize, usize)>,
+    calls: &'a mut Vec<usize>,
+}
+
+impl Body<'_, '_> {
+    fn expr(&mut self, depth: usize) -> Parsed<Expr> {
+        if depth >= 64 {
+            return Err(self.input.error("expression nesting limit (64) exceeded"));
+        }
+        if self.input.take("if") {
+            let (left, op, right) = self.condition(depth + 1)?;
+            self.input.expect("{")?;
+            let yes = self.expr(depth + 1)?;
+            self.input.expect("}")?;
+            self.input.expect("else")?;
+            self.input.expect("{")?;
+            let no = self.expr(depth + 1)?;
+            self.input.expect("}")?;
+            return Ok(Expr::If {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+                yes: Box::new(yes),
+                no: Box::new(no),
+            });
+        }
+        if self.input.take("(") {
+            let value = self.expr(depth + 1)?;
+            self.input.expect(")")?;
+            return Ok(value);
+        }
+        let first = self.input.token();
+        let neg = self.input.take("-");
+        if neg || first.text.starts_with(|c: char| c.is_ascii_digit()) {
+            let digits = self.input.token().text;
+            if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+                return Err(self.input.error("expected decimal digits without suffix"));
+            }
+            let number = if neg {
+                format!("-{digits}")
+            } else {
+                digits.to_owned()
+            };
+            let n = number.parse::<i32>().map_err(|_| {
+                diagnostic(self.input.src, first.offset, "integer outside i32 range")
+            })?;
+            self.input.i += 1;
+            return Ok(Expr::Lit(n));
+        }
+        let name = self.input.name()?;
+        if let Some(i) = self.params.iter().position(|p| p == name) {
+            if self.input.token().text == "(" {
+                return Err(self.input.error("cannot call an i32 parameter"));
+            }
+            return Ok(Expr::Param(i));
+        }
+        let &(callee, arity) = self.symbols.get(name).ok_or_else(|| {
+            diagnostic(
+                self.input.src,
+                first.offset,
+                &format!("unknown name `{name}`"),
+            )
+        })?;
+        self.input.expect("(")?;
+        let mut args = Vec::new();
+        while !self.input.take(")") {
+            if args.len() == arity {
+                return Err(self
+                    .input
+                    .error(&format!("too many arguments for `{name}`")));
+            }
+            args.push(self.expr(depth + 1)?);
+            if !self.input.take(",") {
+                self.input.expect(")")?;
+                break;
+            }
+        }
+        if args.len() != arity {
+            return Err(diagnostic(
+                self.input.src,
+                first.offset,
+                &format!(
+                    "expected {arity} arguments for `{name}`, got {}",
+                    args.len()
+                ),
+            ));
+        }
+        self.calls.push(callee);
+        Ok(Expr::Call(callee, args))
+    }
+
+    fn condition(&mut self, mut depth: usize) -> Parsed<(Expr, Cmp, Expr)> {
+        // Distinguish `if (a) > b` from `if (a > b)` without backtracking.
+        let mut wrappers = 0;
+        while self.input.token().text == "(" {
+            if depth >= 64 {
+                return Err(self.input.error("condition nesting limit (64) exceeded"));
+            }
+            let mut level = 0;
+            let mut end = None;
+            for (n, t) in self.input.tokens[self.input.i..].iter().enumerate() {
+                match t.text {
+                    "(" => level += 1,
+                    ")" => {
+                        level -= 1;
+                        if level == 0 {
+                            end = Some(self.input.i + n);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let idx = end.ok_or_else(|| self.input.error("unclosed condition"))?;
+            if !matches!(self.input.tokens[idx + 1].text, "{" | ")") {
+                break;
+            }
+            self.input.i += 1;
+            depth += 1;
+            wrappers += 1;
+        }
+        let left = self.expr(depth)?;
+        let op = match self.input.token().text {
+            "==" => Cmp::Eq,
+            "!=" => Cmp::Ne,
+            "<" => Cmp::Lt,
+            "<=" => Cmp::Le,
+            ">" => Cmp::Gt,
+            ">=" => Cmp::Ge,
+            _ => return Err(self.input.error("expected an i32 comparison in `if`")),
+        };
+        self.input.i += 1;
+        let right = self.expr(depth)?;
+        for _ in 0..wrappers {
+            self.input.expect(")")?;
+        }
+        Ok((left, op, right))
+    }
+}
+
+/// Parse and check every declaration, including private and unreachable bodies.
+pub fn parse(source: &str) -> Parsed<Vec<Function>> {
+    let tokens = lex(source)?;
+    let mut cursor = Cursor {
+        src: source,
+        tokens: &tokens,
+        i: 0,
+    };
+    let mut signatures = Vec::new();
+    let mut symbols = HashMap::new();
+    while !cursor.token().text.is_empty() {
+        let sig = cursor.signature()?;
+        if symbols
+            .insert(sig.name.clone(), (signatures.len(), sig.params.len()))
+            .is_some()
+        {
+            return Err(diagnostic(source, sig.at, "duplicate function name"));
+        }
+        signatures.push(sig);
+    }
+    if signatures.is_empty() {
+        return Err(cursor.error("expected a function"));
+    }
+    let mut functions = Vec::new();
+    let mut calls = vec![Vec::new(); signatures.len()];
+    for (i, s) in signatures.iter().enumerate() {
+        let mut parser = Body {
+            input: Cursor {
+                src: source,
+                tokens: &tokens,
+                i: s.body_start,
+            },
+            params: &s.params,
+            symbols: &symbols,
+            calls: &mut calls[i],
+        };
+        let body = parser.expr(0)?;
+        parser.input.expect("}")?;
+        functions.push(Function {
+            name: s.name.clone(),
+            export: s.export,
+            params: s.params.clone(),
+            body,
+        });
+    }
+    // Remove leaves iteratively to avoid consuming the host stack on a long
+    // chain of calls. Remaining nodes reach at least one recursive function.
+    let mut incoming = vec![Vec::new(); calls.len()];
+    let mut remaining: Vec<_> = calls.iter().map(Vec::len).collect();
+    let mut todo = Vec::new();
+    for (i, list) in calls.iter().enumerate() {
+        if list.is_empty() {
+            todo.push(i);
+        }
+        for &target in list {
+            incoming[target].push(i);
+        }
+    }
+    while let Some(i) = todo.pop() {
+        for &caller in &incoming[i] {
+            remaining[caller] -= 1;
+            if remaining[caller] == 0 {
+                todo.push(caller);
+            }
+        }
+    }
+    if let Some(i) = remaining.iter().position(|&n| n > 0) {
+        return Err(diagnostic(
+            source,
+            signatures[i].at,
+            "recursive call graphs are unsupported",
+        ));
+    }
+    Ok(functions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forward_call_and_nested_comments() {
+        let f = parse(
+            r#"
+            #[unsafe(no_mangle)] pub extern "C" fn compute() -> i32 {
+                max(42, /* outer /* inner */ } */ 17,)
+            }
+            // Signed maximum
+            fn max(a: i32, b: i32) -> i32 { if (a > b) { a } else { b } }
+        "#,
+        )
+        .unwrap();
+        assert!(f[0].export);
+        assert!(matches!(&f[0].body,Expr::Call(1,v) if v.len()==2));
+        assert!(matches!(&f[1].body, Expr::If { op: Cmp::Gt, .. }));
+    }
+
+    #[test]
+    fn bounds_and_parentheses() {
+        let f = parse("fn f(x:i32)->i32{if (x) <= -2147483648 { (x) } else {2147483647}}").unwrap();
+        assert!(matches!(&f[0].body, Expr::If { op: Cmp::Le, .. }));
+        for n in ["2147483648", "-2147483649", "12u8", "--2"] {
+            assert!(parse(&format!("fn f()->i32{{{n}}}")).is_err());
+        }
+    }
+
+    #[test]
+    fn diagnostics_include_location() {
+        assert!(parse("fn f()->i32{\n  unknown() }")
+            .unwrap_err()
+            .starts_with("2:3:"));
+        assert!(parse("/* nested /* closed */")
+            .unwrap_err()
+            .starts_with("1:1:"));
+    }
+
+    #[test]
+    fn reject_invalid_or_unsupported_programs() {
+        for program in [
+            "fn f(a:i32,a:i32)->i32{a}",
+            "fn f()->i32{2} fn f()->i32{3}",
+            "fn f()->i32{g(0)} fn g()->i32{42}",
+            "fn f(a:i32)->i32{a} fn g()->i32{f()}",
+            "fn f(x:i32)->i32{x()}",
+            "fn f()->i32{g()} fn g()->i32{f()}",
+            "fn f()->i32{if 1 {2} else {3}}",
+            "fn f()->u32{0}",
+            "fn f()->i32{1 + 2}",
+            "fn f()->i32{1",
+            "fn f()->i32{if 1 > 0 {2}}",
+            "fn if()->i32{1}",
+        ] {
+            assert!(parse(program).is_err(), "{program}");
+        }
+    }
+
+    #[test]
+    fn bounded_expression_depth() {
+        let expr = format!("{}0{}", "(".repeat(200), ")".repeat(200));
+        assert!(parse(&format!("fn f()->i32{{{expr}}}")).is_err());
+    }
+}
