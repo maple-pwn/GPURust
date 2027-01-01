@@ -63,11 +63,115 @@ struct Token<'s> {
     offset: usize,
 }
 
+const EXCERPT_WIDTH: usize = 80;
+
+/// Approximate terminal width for aligning the caret line. Wide CJK and emoji
+/// characters occupy two columns; combining marks occupy none. Tabs are copied
+/// verbatim into the caret line instead of being expanded.
+fn display_width(c: char) -> usize {
+    let cp = c as u32;
+    let zero = matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+    );
+    let wide = matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA000..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    );
+    if zero || (c.is_control() && c != '\t') {
+        0
+    } else if wide {
+        2
+    } else {
+        1
+    }
+}
+
+fn excerpt(chars: &[char], pos: usize) -> (String, String) {
+    let total: usize = chars.iter().map(|&c| display_width(c)).sum();
+    let (start, end) = if total <= EXCERPT_WIDTH {
+        (0, chars.len())
+    } else {
+        // Keep context before the caret, then fill to the width budget.
+        let mut start = pos;
+        let mut before = 0;
+        while start > 0 {
+            let w = display_width(chars[start - 1]);
+            if before + w > EXCERPT_WIDTH / 2 {
+                break;
+            }
+            before += w;
+            start -= 1;
+        }
+        let mut end = pos;
+        let mut used = before;
+        while end < chars.len() {
+            let w = display_width(chars[end]);
+            if used + w > EXCERPT_WIDTH - 6 {
+                break;
+            }
+            used += w;
+            end += 1;
+        }
+        (start, end)
+    };
+    let mut text = String::new();
+    let mut caret = String::new();
+    if start > 0 {
+        text.push_str("...");
+        caret.push_str("   ");
+    }
+    text.extend(&chars[start..end]);
+    if end < chars.len() {
+        text.push_str("...");
+    }
+    for &c in &chars[start..pos.min(end)] {
+        if c == '\t' {
+            caret.push('\t');
+        } else {
+            caret.extend(std::iter::repeat_n(' ', display_width(c)));
+        }
+    }
+    caret.push('^');
+    (text, caret)
+}
+
 fn diagnostic(src: &str, offset: usize, msg: &str) -> String {
     let prefix = &src[..offset];
     let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
-    let col = prefix.rsplit('\n').next().unwrap().chars().count() + 1;
-    format!("{line}:{col}: {msg}")
+    let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
+    let line_end = src[line_start..]
+        .find('\n')
+        .map_or(src.len(), |i| line_start + i);
+    let chars: Vec<char> = src[line_start..line_end].chars().collect();
+    let pos = prefix[line_start..].chars().count().min(chars.len());
+    let col = pos + 1;
+    let (text, caret) = excerpt(&chars, pos);
+    let number = line.to_string();
+    let pad = " ".repeat(number.len());
+    let source = if text.is_empty() {
+        format!("{number} |")
+    } else {
+        format!("{number} | {text}")
+    };
+    format!("{line}:{col}: {msg}\n{pad} |\n{source}\n{pad} | {caret}")
 }
 
 fn lex(src: &str) -> Parsed<Vec<Token<'_>>> {
@@ -614,6 +718,25 @@ mod tests {
         assert!(parse("/* nested /* closed */")
             .unwrap_err()
             .starts_with("1:1:"));
+    }
+
+    #[test]
+    fn diagnostics_show_excerpt_and_caret() {
+        let err = parse("fn f() -> i32 {\n  unknown()\n}\n").unwrap_err();
+        assert_eq!(
+            err,
+            "2:3: unknown name `unknown`\n  |\n2 |   unknown()\n  |   ^"
+        );
+        let err = parse("fn f() -> i32 {\n").unwrap_err();
+        assert_eq!(err, "2:1: expected `}` to close function\n  |\n2 |\n  | ^");
+    }
+
+    #[test]
+    fn long_lines_are_truncated_around_the_caret() {
+        let long = format!("fn f()->i32{{{}}}", "1+".repeat(200));
+        let err = parse(&long).unwrap_err();
+        assert!(err.lines().all(|l| l.chars().count() <= 88), "{err}");
+        assert!(err.lines().last().unwrap().ends_with('^'), "{err}");
     }
 
     #[test]
