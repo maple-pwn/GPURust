@@ -1,4 +1,6 @@
 //! Compile a single source file to one ELF relocatable object.
+#[cfg(feature = "cuda")]
+mod cuda;
 mod elf;
 mod frontend;
 mod lower;
@@ -8,12 +10,14 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "Usage: gpurust <input.rs> -o <output.o>\n       gpurust --check <input.rs>";
+const USAGE: &str =
+    "Usage: gpurust [--cuda] <input.rs> -o <output.o>\n       gpurust --check <input.rs>";
 
 fn run() -> Result<(), String> {
     let mut input = None;
     let mut output = None;
     let mut check = false;
+    let mut use_cuda = false;
     let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -26,6 +30,7 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             Some("--check") => check = true,
+            Some("--cuda") => use_cuda = true,
             Some("-o") if output.is_none() => {
                 output = Some(PathBuf::from(args.next().ok_or(USAGE)?))
             }
@@ -37,7 +42,7 @@ fn run() -> Result<(), String> {
         }
     }
     let input = input.ok_or(USAGE)?;
-    if check == output.is_some() {
+    if check == output.is_some() || (check && use_cuda) {
         return Err(USAGE.into());
     }
     let src = fs::read_to_string(&input).map_err(|e| format!("{}: {e}", input.display()))?;
@@ -48,7 +53,18 @@ fn run() -> Result<(), String> {
     }
     let path = output.ok_or(USAGE)?;
     let plan = lower::plan(&functions)?;
-    let text = plan.encode();
+    let text = if use_cuda {
+        #[cfg(feature = "cuda")]
+        {
+            cuda::encode(&plan)?
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            return Err("rebuild with cargo build --release --features cuda".into());
+        }
+    } else {
+        plan.encode()
+    };
     let bytes = elf::object(&text, &plan.symbols)?;
     // Create a fresh sibling file. Atomic replacement also avoids writing
     // through hard links or leaving a half-written object after a failure.
