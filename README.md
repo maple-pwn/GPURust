@@ -36,6 +36,8 @@ pub extern "C" fn compute() -> i32 {
 
 Check a file without emitting code with `target/release/gpurust --check examples/max.rs`. To inspect the result, run `readelf -s max.o` or `objdump -dr -Mintel max.o`.
 
+To follow the offsets and signed jumps before encoding, try `target/release/gpurust --dump-plan examples/score.rs`. The [plan format](docs/plan.md) shows how to verify a relocation-free call by hand.
+
 ## Try CUDA emission
 
 The frontend, offset assignment and ELF writer run on the host. A CUDA thread encodes each instruction record directly into its assigned slice and computes relative call and branch offsets. This is an experimental split. We have not measured an end-to-end speedup.

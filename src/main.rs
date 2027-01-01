@@ -3,21 +3,23 @@
 mod cuda;
 mod elf;
 mod frontend;
+mod inspect;
 mod lower;
 
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str =
-    "Usage: gpurust [--cuda] <input.rs> -o <output.o>\n       gpurust --check <input.rs>";
+const USAGE:&str="Usage: gpurust [--cuda] <input.rs> -o <output.o>\n       gpurust --check <input.rs>\n       gpurust --dump-plan <input.rs>";
 
 fn run() -> Result<(), String> {
     let mut input = None;
     let mut output = None;
     let mut check = false;
     let mut use_cuda = false;
+    let mut dump = false;
     let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -29,8 +31,9 @@ fn run() -> Result<(), String> {
                 println!("gpurust {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
-            Some("--check") => check = true,
-            Some("--cuda") => use_cuda = true,
+            Some("--check") if !check => check = true,
+            Some("--dump-plan") if !dump => dump = true,
+            Some("--cuda") if !use_cuda => use_cuda = true,
             Some("-o") if output.is_none() => {
                 output = Some(PathBuf::from(args.next().ok_or(USAGE)?))
             }
@@ -42,7 +45,9 @@ fn run() -> Result<(), String> {
         }
     }
     let input = input.ok_or(USAGE)?;
-    if check == output.is_some() || (check && use_cuda) {
+    if usize::from(check) + usize::from(dump) + usize::from(output.is_some()) != 1
+        || (use_cuda && output.is_none())
+    {
         return Err(USAGE.into());
     }
     let src = fs::read_to_string(&input).map_err(|e| format!("{}: {e}", input.display()))?;
@@ -51,8 +56,16 @@ fn run() -> Result<(), String> {
         println!("checked {} functions", functions.len());
         return Ok(());
     }
-    let path = output.ok_or(USAGE)?;
     let plan = lower::plan(&functions)?;
+    if dump {
+        let view = inspect::dump(&plan);
+        return match std::io::stdout().lock().write_all(view.as_bytes()) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+            Err(e) => Err(e.to_string()),
+        };
+    }
+    let path = output.ok_or(USAGE)?;
     let text = if use_cuda {
         #[cfg(feature = "cuda")]
         {
@@ -72,7 +85,6 @@ fn run() -> Result<(), String> {
         return Err("input and output must differ".into());
     }
     let tmp = path.with_file_name(format!(".gpurust-{}.tmp", std::process::id()));
-    use std::io::Write;
     let mut file = fs::File::create_new(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     if let Err(err) = file.write_all(&bytes).and_then(|_| fs::rename(&tmp, &path)) {
         let _ = fs::remove_file(tmp);
