@@ -5,7 +5,7 @@ The experiment starts from a testable question. Can the compiler give many indep
 ## Layout before emission
 
 1. The lexer handles nested comments and records source offsets. A signature pass assigns function IDs before checking the bodies. The second pass resolves calls, checks arity and rejects cyclic call graphs.
-2. The lowering pass walks each expression. Results go into EAX. Six System V argument registers are saved in a 48-byte frame. The compiler pushes pending operands and previously evaluated arguments, so a nested call may overwrite any caller-saved register. An odd number of pending 8-byte values requires one padding slot at a call.
+2. The lowering pass walks each expression. Results go into EAX. Parameters and locals occupy four-byte stack slots. The peak live slot count sets the frame size, rounded up to 16 bytes. Slots 0–31 use a signed 8-bit displacement and larger slots use a 32-bit displacement. A new binding becomes visible after its initializer. Sibling blocks can reuse slots. The compiler pushes pending operands and previously evaluated arguments, so a nested call may overwrite any caller-saved register. An odd number of pending 8-byte values requires one padding slot at a call.
 3. Each row contains three unsigned 32-bit fields, an opcode, an operand and a byte offset. All control transfers have fixed widths. An exclusive prefix sum of widths fixes the layout in source order. A branch operand identifies another row. Both backends independently compute the signed displacement from the end of the instruction.
 4. The host writer places the bytes in one ELF64 text section. All targets lie within it. Local and exported function symbols are listed separately. The empty GNU stack note requests a non-executable stack.
 
