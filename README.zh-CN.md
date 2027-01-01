@@ -22,6 +22,8 @@ cc examples/main.c max.o -o demo
 
 [示例程序](examples/max.rs) 调用 `max(42, 17)`，再通过 C 接口将结果返回给主程序。运行后应打印 `42`。可用 `objdump -dr -Mintel max.o` 查看机器指令。
 
+执行 `target/release/gpurust --dump-plan examples/score.rs` 可直接查看函数边界、栈槽、每行宽度和跳转距离，不生成文件。详见[指令布局格式](docs/plan.md)。
+
 ## 用 GPU 编码
 
 安装匹配显卡的 CUDA Toolkit。下列步骤接在上面的 CPU 示例之后。实测环境为 WSL2、RTX 5070 和 CUDA 12.9。默认由 nvcc 识别架构，也可设置 `GPU_ARCH`。
