@@ -40,7 +40,7 @@ To follow the offsets and signed jumps before encoding, try `target/release/gpur
 
 ## Try CUDA emission
 
-The host checks functions and lowers them to eight-byte records. CUDA computes instruction widths, scans them to assign offsets, resolves relative branches and emits machine code. The host writes ELF headers and symbols. On an RTX 5070, the largest synthetic input (16,384 functions) took **44.13 ms on CPU and 44.88 ms with CUDA** in a warm process. The CPU frontend accounted for 83% of the CPU path. See the [timings, raw samples and reproduction steps](research/pipeline.md) for startup costs and the limits of this result.
+The host checks functions and lowers them to eight-byte records. CUDA computes instruction widths, scans them to assign offsets, resolves relative branches and emits machine code. The host writes ELF headers and symbols. On an RTX 5070, the largest synthetic input (16,384 functions) took **44.22 ms on CPU and 46.24 ms with CUDA** in a warm process. The CPU frontend accounted for 83% of the CPU path. See the [timings, raw samples and reproduction steps](research/pipeline.md) for startup costs and the limits of this result.
 
 With an NVIDIA GPU and a compatible CUDA toolkit (tested with CUDA 12.9 on an RTX 5070), run the following in the repository after the CPU example. Set `CUDA_HOME` if needed. The default architecture is `native`. Override with `GPU_ARCH=sm_120` for the tested device.
 

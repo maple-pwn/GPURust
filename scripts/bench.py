@@ -105,10 +105,12 @@ def validate(data):
             raise ValueError(f"incomplete sample for {n} functions")
 
 
-def report(path):
+def report(path, expected_sizes=None):
     with path.open() as f:
         data = list(csv.DictReader(f))
     validate(data)
+    if expected_sizes is not None and set(expected_sizes) != {int(r["functions"]) for r in data}:
+        raise ValueError("function counts do not match --sizes")
     print("Median milliseconds. CLI includes process and file I/O. Warm starts in memory.")
     print("functions rows text cold_cpu cold_cuda warm_cpu warm_cuda cpu_parse cuda_parse "
           "cpu_pack cuda_pack cpu_backend "
@@ -129,15 +131,17 @@ def report(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sizes", nargs="+", type=int, default=[1, 128, 2048, 16384])
+    parser.add_argument("--sizes", nargs="+", type=int,
+                        help="function counts to run or require in a saved CSV")
     parser.add_argument("--output", type=Path, default=Path("target/pipeline.csv"))
     parser.add_argument("--report", type=Path, help="summarize a saved CSV without CUDA")
     args = parser.parse_args()
-    if args.report:
-        report(args.report)
-        return
-    if any(n <= 0 or n > 65536 for n in args.sizes) or len(set(args.sizes)) != len(args.sizes):
+    sizes = args.sizes or [1, 128, 2048, 16384]
+    if any(n <= 0 or n > 65536 for n in sizes) or len(set(sizes)) != len(sizes):
         parser.error("use distinct counts between 1 and 65536")
+    if args.report:
+        report(args.report, args.sizes)
+        return
     output = args.output.resolve()
     if output.suffix != ".csv" or output.exists():
         parser.error("choose a new .csv output path")
@@ -150,12 +154,12 @@ def main():
     writer = csv.writer(buf, lineterminator="\n")
     writer.writerow(FIELDS)
     with tempfile.TemporaryDirectory() as tmp:
-        for n in args.sizes:
+        for n in sizes:
             writer.writerows(sample(n, Path(tmp)))
     output.parent.mkdir(exist_ok=True, parents=True)
     with output.open("x", encoding="utf-8") as f:
         f.write(buf.getvalue())
-    report(output)
+    report(output, sizes)
 
 
 if __name__ == "__main__":

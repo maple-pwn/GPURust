@@ -3,6 +3,7 @@
 ## 0.2.0
 
 - Compile immutable `let` bindings, optional `: i32` annotations, shadowing, nested blocks and signed integer expressions using `+`, `-`, `*` and unary negation. Arithmetic wraps at 32 bits. Try [score.rs](examples/score.rs).
+- Accept decimal digit separators such as `1_000` and show a source excerpt with a caret in parser diagnostics.
 - Inspect instruction widths, targets and signed displacements with [`--dump-plan`](docs/plan.md). This mode requires no GPU.
 - Compute widths, byte offsets and branch displacements on the GPU when using `--cuda`. The host still parses, checks and lowers the input, then builds the ELF object.
 - Reject an unparenthesized block or `if` followed by arithmetic where Rust would treat the leading expression as a statement.

@@ -1,13 +1,14 @@
 # From source to an ELF object on an RTX 5070
 
-**The CUDA path did not beat the CPU path at any tested size.** For 16,384 generated functions the median warm compile took 44.13 ms on the CPU and 44.88 ms with CUDA. The two sets of nine samples overlap. These timings describe this compiler and a synthetic workload on one machine. They do not measure rustc, a Cargo build or the earlier [closure trace](README.md).
+**The CUDA path did not beat the CPU path at any tested size.** For 16,384 generated functions the release build took 44.22 ms on the CPU and 46.24 ms with CUDA in a warm process. A first run before two frontend changes measured 44.13 ms and 44.88 ms. These timings describe this compiler and a synthetic workload on one machine. They do not measure rustc, a Cargo build or the earlier [closure trace](README.md).
 
 ## Reproduce
 
-Use Python 3.9 or newer to check the 124 saved samples and print the medians. This command works without a GPU.
+Use Python 3.9 or newer to check both sets of 124 saved samples and print the medians. Each command works without a GPU.
 
 ```sh
-python3 scripts/bench.py --report research/rtx5070-layout.csv
+python3 scripts/bench.py --report research/rtx5070-release.csv --sizes 1 128 2048 16384
+python3 scripts/bench.py --report research/rtx5070-layout.csv --sizes 1 128 2048 16384
 ```
 
 To repeat the experiment, set up [CUDA](../README.md#try-cuda-emission) and choose a new output path. The script builds the release binary with the CUDA feature enabled and runs both paths of that binary. It refuses to overwrite an existing CSV.
@@ -18,7 +19,22 @@ python3 scripts/bench.py --output target/run.csv
 
 The [generator](../scripts/bench.py) creates one file per size. Each function takes two i32 arguments and uses a local binding, a comparison and arithmetic. Larger inputs include calls in both directions across the file. The largest input is 1,701,539 bytes. The test machine ran WSL2 on a Ryzen 7 9800X3D with an RTX 5070, driver 616.64, CUDA 12.9.86, rustc 1.100.1 and Python 3.12.3. The CPU path uses a single compiler thread.
 
-## Source to object
+## Release verification
+
+We repeated all four sizes after merging decimal separator support and diagnostic excerpts. The [release CSV](rtx5070-release.csv) uses compiler revision [cb7992a](https://github.com/maple-pwn/GPURust/commit/cb7992ae842efd7b5ea4bf6130ebaa0937293330). Times below are medians in milliseconds. Differences between runs may include machine noise. Do not attribute them to the two changes.
+
+| Functions | New process CPU | New process CUDA | Warm CPU | Warm CUDA | CPU backend | CUDA backend |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1.08633 | 196.70318 | 0.00793 | 0.55739 | 0.00079 | 0.55299 |
+| 128 | 1.39290 | 186.17610 | 0.31217 | 0.92586 | 0.00778 | 0.62377 |
+| 2,048 | 6.69743 | 212.97572 | 4.97306 | 5.60023 | 0.10389 | 0.72993 |
+| 16,384 | 45.09499 | 244.99211 | 44.22230 | 46.24432 | 1.16017 | 2.35924 |
+
+On the largest input the median frontend share of the warm CPU path was 82.60%. The median backend share was 2.59%. Eliminating backend time with all other costs fixed would yield a median speedup of 1.027×. The calculation is described below.
+
+## First run from source to object
+
+The remaining tables analyze the [first run](rtx5070-layout.csv) in detail. Its compiler is preserved at [1f55c9c](https://github.com/maple-pwn/GPURust/commit/1f55c9c). Both runs use the same generator and sampling protocol.
 
 All times are medians in milliseconds. Each run must produce exactly the same ELF bytes as an untimed CPU compilation. The comparison takes place outside the timer. No run includes the final system link.
 
@@ -33,7 +49,7 @@ All times are medians in milliseconds. Each run must produce exactly the same EL
 - **Warm** uses a [release test harness](../src/measurement.rs) in one process per size. It keeps the input string in memory, warms each path twice and records nine trials per path. Every trial parses again, lowers the program, computes layout, emits code, builds the ELF buffer and drops the intermediate data. There is no disk access inside this timer. Both experiments alternate which backend runs first.
 - **Profile** runs three additional CUDA trials per size. Only these trials enable CUDA events. The [raw CSV](rtx5070-layout.csv) records times in nanoseconds, with empty fields for unmeasured intervals. The event readings were converted from floating-point milliseconds.
 
-## Where the time goes
+### Where the time goes
 
 These are warm stage medians in milliseconds. Parsing includes lexing, collecting signatures, name resolution, checking bodies and checking the call graph. Packing lowers expressions to eight-byte rows and records function starts. The backend includes symbol construction, allocations, layout and encoding. The CUDA backend also pays for transfers, synchronization and freeing device memory. ELF assembly and cleanup contribute to wall time separately.
 
@@ -46,7 +62,7 @@ These are warm stage medians in milliseconds. Parsing includes lexing, collectin
 
 Both paths parse and pack on the host. For the largest input the median of the **per-trial** CPU ratios `parse_ns / wall_ns` is 83.41%. The median backend share is 2.33%. Setting only that backend interval to zero would give a median speedup of **1.024×** under fixed costs elsewhere. Compute this as the median of `wall_ns / (wall_ns - backend_ns)` over the nine warm CPU rows. The estimate applies only to this split and workload.
 
-## Device intervals
+### Device intervals
 
 | Functions | Upload (ms) | Widths, scan and encoding (ms) | Readback (ms) |
 | ---: | ---: | ---: | ---: |
