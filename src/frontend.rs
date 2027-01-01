@@ -160,8 +160,7 @@ fn diagnostic(src: &str, offset: usize, msg: &str) -> String {
     let line_end = src[line_start..]
         .find('\n')
         .map_or(src.len(), |i| line_start + i);
-    let line_text = src[line_start..line_end].strip_suffix('
-').unwrap_or(&src[line_start..line_end]);
+    let line_text = src[line_start..line_end].strip_suffix('\r').unwrap_or(&src[line_start..line_end]);
     let chars: Vec<char> = line_text.chars().collect();
     let pos = prefix[line_start..].chars().count().min(chars.len());
     let col = pos + 1;
