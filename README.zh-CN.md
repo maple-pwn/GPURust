@@ -1,6 +1,6 @@
 # GPURust
 
-[English](README.md) · [编译器结构](docs/architecture.md) · [开发任务](https://github.com/maple-pwn/GPURust/issues)
+[English](README.md) · [编译器结构](docs/architecture.md) · [查看目标文件](docs/object-inspection.md) · [开发任务](https://github.com/maple-pwn/GPURust/issues)
 
 GPURust 是一个面向 Linux x86-64 的实验性 Rust 子集编译器。你可以用 CPU 或 NVIDIA GPU 生成 CPU 执行的机器指令。输入一份源码，得到系统链接器可以使用的 ELF 目标文件。
 
