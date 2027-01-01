@@ -1,6 +1,6 @@
 # GPURust
 
-[简体中文](README.zh-CN.md) · [How it works](docs/architecture.md) · [Open tasks](https://github.com/maple-pwn/GPURust/issues)
+[简体中文](README.zh-CN.md) · [How it works](docs/architecture.md) · [Inspect the object](docs/object-inspection.md) · [Open tasks](https://github.com/maple-pwn/GPURust/issues)
 
 [![License MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
