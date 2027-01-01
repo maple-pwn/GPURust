@@ -27,22 +27,53 @@ __global__ void encode(const Row *rows, U count, Byte *text) {
   constexpr Byte regs[] = {7, 6, 2, 1, 0, 1};
   constexpr Byte inverse[] = {0x85, 0x84, 0x8d, 0x8f, 0x8e, 0x8c};
   switch (r.op) {
-  case 0: { // frame and six 8-byte parameter slots
-    constexpr Byte bytes[] = {0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 48};
-    for (U j = 0; j < 8; ++j)
+  case 0: { // stack reservation is a multiple of 16
+    constexpr Byte bytes[] = {0x55, 0x48, 0x89, 0xe5, 0x48, 0x81, 0xec};
+    for (U j = 0; j < 7; ++j)
       dst[j] = bytes[j];
+    put32(dst + 7, a);
     break;
   }
   case 1: // save incoming argument
-    dst[0] = a < 4 ? 0x48 : 0x4c;
+    dst[0] = a < 4 ? 0x40 : 0x44;
     dst[1] = 0x89;
     dst[2] = 0x45 | (regs[a] << 3);
-    dst[3] = Byte(0 - 8 * (a + 1));
+    dst[3] = Byte(0 - 4 * (a + 1));
     break;
   case 2:
-    dst[0] = 0x8b;
-    dst[1] = 0x45;
-    dst[2] = Byte(0 - 8 * (a + 1));
+  case 16: {
+    dst[0] = r.op == 2 ? 0x8b : 0x89;
+    const U disp = 0 - 4 * (a + 1);
+    if (a < 32) {
+      dst[1] = 0x45;
+      dst[2] = Byte(disp);
+    } else {
+      dst[1] = 0x85;
+      put32(dst + 2, disp);
+    }
+    break;
+  }
+  case 17: // add eax,ecx
+    dst[0] = 0x59;
+    dst[1] = 0x01;
+    dst[2] = 0xc8;
+    break;
+  case 18: // sub ecx,eax then mov eax,ecx
+    dst[0] = 0x59;
+    dst[1] = 0x29;
+    dst[2] = 0xc1;
+    dst[3] = 0x89;
+    dst[4] = 0xc8;
+    break;
+  case 19: // imul eax,ecx
+    dst[0] = 0x59;
+    dst[1] = 0x0f;
+    dst[2] = 0xaf;
+    dst[3] = 0xc1;
+    break;
+  case 20: // neg eax
+    dst[0] = 0xf7;
+    dst[1] = 0xd8;
     break;
   case 3:
     dst[0] = 0xb8;
