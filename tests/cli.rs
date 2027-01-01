@@ -150,3 +150,23 @@ fn a_cpu_only_build_does_not_silently_emulate_cuda() {
     assert!(!out.exists());
     assert!(String::from_utf8_lossy(&run.stderr).contains("--features cuda"));
 }
+
+
+#[test]
+fn crlf_diagnostic_matches_lf() {
+    let work = scratch("crlf");
+    let src = work.0.join("bad.rs");
+    let mut stderr = Vec::new();
+    for source in ["fn f() -> i32 { missing }\n", "fn f() -> i32 { missing }\r\n"] {
+        fs::write(&src, source).unwrap();
+        let run = Command::new(env!("CARGO_BIN_EXE_gpurust"))
+            .arg("--check")
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(!run.status.success());
+        assert!(!run.stderr.contains(&b'\r'), "{:?}", run.stderr);
+        stderr.push(run.stderr);
+    }
+    assert_eq!(stderr[0], stderr[1]);
+}
